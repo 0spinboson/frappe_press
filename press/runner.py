@@ -283,11 +283,22 @@ class Ansible:
 			loader=self.loader,
 			passwords=self.passwords,
 		)
-		# Use AnsibleCallback so we can receive updates for tasks execution
-		self.executor._tqm._stdout_callback = self.callback
+		# Wire up AnsibleCallback. ansible-core 2.20+ renamed `_stdout_callback`
+		# (instance) to `_stdout_callback_name` (string resolved via plugin loader)
+		# and ignores direct instance assignment. Pre-load the built-in stdout
+		# plugin and append our callback to the plugin list so it receives events.
+		tqm = self.executor._tqm
 		self.callback.play = self.play
 		self.callback.tasks = self.tasks
 		self.callback.task_list = self.task_list
+		if hasattr(tqm, "_stdout_callback_name"):
+			tqm._stdout_callback_name = tqm._stdout_callback_name or "minimal"
+			tqm.load_callbacks()
+			self.callback._init_callback_methods()
+			self.callback.set_options()
+			tqm._callback_plugins.append(self.callback)
+		else:
+			tqm._stdout_callback = self.callback
 		self.executor.run()
 		return frappe.get_doc("Ansible Play", self.play)
 
