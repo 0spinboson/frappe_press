@@ -31,9 +31,16 @@
     url: https://nginx.org/keys/nginx_signing.key
     state: present
 
-- name: Add Docker Repository
+# Older versions always used the 20.04 (focal) repository; drop it on newer releases
+- name: Remove Ubuntu 20.04 Docker Repository on Newer Releases
   apt_repository:
     repo: deb https://download.docker.com/linux/ubuntu focal stable
+    state: absent
+  when: ansible_distribution_release != 'focal'
+
+- name: Add Docker Repository
+  apt_repository:
+    repo: deb https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable
     state: present
     update_cache: true
 
