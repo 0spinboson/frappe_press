@@ -392,7 +392,7 @@ COPY --chown=frappe:frappe apps.txt /home/frappe/frappe-bench/sites/apps.txt
 
 # Re-link all app assets to ensure apps with build-generated public dirs are included
 # Note: bench build may fail on some app build commands (e.g., hrms frontend) but asset linking succeeds first
-RUN bench build --hard-link || echo "Asset linking completed (some app builds may have failed)" `#stage-apps-link-assets`
+RUN --mount=type=cache,sharing=locked,target=/home/frappe/.cache,uid=1000,gid=1000 bench build --hard-link || echo "Asset linking completed (some app builds may have failed)" `#stage-apps-link-assets`
 
 # Create custom mounts
 {% for m in doc.container_mounts %}
