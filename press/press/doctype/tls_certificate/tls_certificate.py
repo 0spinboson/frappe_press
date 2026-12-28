@@ -476,7 +476,8 @@ def notify_custom_tls_renewal():
 def update_server_tls_certifcate(server, certificate, throw_on_failure: bool = False):
 	try:
 		proxysql_admin_password = None
-		if server.doctype == "Proxy Server":
+		# Every proxy has a password, also one without ProxySQL
+		if server.doctype == "Proxy Server" and server.is_proxysql_setup:
 			proxysql_admin_password = server.get_password("proxysql_admin_password")
 		ansible = Ansible(
 			playbook="tls.yml",
