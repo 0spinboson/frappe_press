@@ -8,6 +8,12 @@ ENV DEBIAN_FRONTEND noninteractive
 ENV OPENBLAS_NUM_THREADS 1
 ENV MKL_NUM_THREADS 1
 
+# Switch apt to a local mirror (security.ubuntu.com via Cloudflare has been flaky/DDoSed)
+RUN sed -i \
+  -e 's|http://archive.ubuntu.com/ubuntu|http://nl.archive.ubuntu.com/ubuntu|g' \
+  -e 's|http://security.ubuntu.com/ubuntu|http://nl.archive.ubuntu.com/ubuntu|g' \
+  /etc/apt/sources.list
+
 # Install essential packages
 RUN --mount=type=cache,sharing=locked,target=/var/cache/apt apt-get update \
   && apt-get install --yes --no-install-suggests --no-install-recommends \
@@ -118,9 +124,14 @@ RUN --mount=type=cache,target=/root/.cache/pip \
        export PYTHON_SHORT_VERSION=$(echo "${PYTHON_VERSION}" | cut -d. -f1,2); \
      else \
        export PYTHON_SHORT_VERSION="${PYTHON_VERSION}"; \
-       export PYTHON_FULL_VERSION=$(curl -s https://www.python.org/ftp/python/ | sed -n "s/.*${PYTHON_VERSION}\\.\([0-9]*\).*/${PYTHON_VERSION}.\\1/p" | sort -V | tail -1); \
+       export PYTHON_FULL_VERSION=""; \
+       for v in $(curl -s https://www.python.org/ftp/python/ | sed -n "s/.*${PYTHON_VERSION}\\.\([0-9]*\).*/${PYTHON_VERSION}.\\1/p" | sort -V -r | uniq); do \
+         if curl -fsI "https://www.python.org/ftp/python/$v/Python-$v.tgz" >/dev/null; then \
+           export PYTHON_FULL_VERSION="$v"; break; \
+         fi; \
+       done; \
        if [ -z "${PYTHON_FULL_VERSION}" ]; then \
-         echo "Error: Could not find Python version matching ${PYTHON_VERSION}" && exit 1; \
+         echo "Error: Could not find a published Python tarball matching ${PYTHON_VERSION}" && exit 1; \
        fi; \
      fi \
   && echo "Building Python ${PYTHON_FULL_VERSION}" \
