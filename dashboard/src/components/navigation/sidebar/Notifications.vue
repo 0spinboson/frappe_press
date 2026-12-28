@@ -1,57 +1,48 @@
 <script setup lang="ts">
 import {
-	Popover,
 	Badge,
 	Button,
-	Tooltip,
-	Tabs,
-	frappeRequest,
 	createListResource,
-} from 'frappe-ui';
-
-import { h, ref, watch, nextTick } from 'vue';
-import { toast } from 'vue-sonner';
-import { dayjsLocal } from '@/utils/dayjs';
-
+	Popover,
+	Tabs,
+	Tooltip,
+} from 'frappe-ui'
+import { h, nextTick, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { toast } from 'vue-sonner'
+import Scrollbar from '@/components/common/Scrollbar.vue'
+import SupportAccessDialog from '@/components/SupportAccessDialog.vue'
 import {
+	markAllNotificationsAsRead,
 	unreadNotificationsCount,
 	unreadSupportNotificationsCount,
-} from '@/data/notifications';
+} from '@/data/notifications'
+import { getTeam } from '@/data/team'
+import { renderDialog } from '@/utils/components'
+import { dayjsLocal } from '@/utils/dayjs'
+import { isMobile } from '@/utils/device'
+import { sanitizeHtml } from '@/utils/format'
+import { getDocResource } from '@/utils/resource'
+import Item from './Item.vue'
+import { useRealtimeNotifs } from './useRealtimeNotifs'
 
-import { renderDialog } from '@/utils/components';
-import { useRouter } from 'vue-router';
-import { getDocResource } from '@/utils/resource';
-
-import Scrollbar from '@/components/common/Scrollbar.vue';
-import SupportAccessDialog from '@/components/SupportAccessDialog.vue';
-
-let props = defineProps({
-	item: {
-		type: Object,
-		required: true,
-	},
-});
-
-const formatHtml = (str: string) => {
-	return str.replace(/<(?!\/?b\b)[^>]*>/g, '').split('\n')[0];
-};
-
-const scrollRef = ref(null);
-const router = useRouter();
+const scrollRef = ref(null)
+const router = useRouter()
+const team = getTeam()
 
 const loadMore = async () => {
-	await resource.next();
-	await nextTick();
+	await resource.next()
+	await nextTick()
 
-	const el = scrollRef.value?.$el;
+	const el = scrollRef.value?.$el
 	if (el) {
-		const scrollable = el.querySelector('[data-reka-scroll-area-viewport]');
+		const scrollable = el.querySelector('[data-reka-scroll-area-viewport]')
 		scrollable.scrollBy({
 			top: 500,
 			behavior: 'smooth',
-		});
+		})
 	}
-};
+}
 const resource = createListResource({
 	doctype: 'Press Notification',
 	url: 'press.api.notifications.get_notifications',
@@ -59,7 +50,7 @@ const resource = createListResource({
 	cache: ['Notifications'],
 	start: 0,
 	pageLength: 10,
-});
+})
 
 const markAsRead = (row, togglePopover) => {
 	const docres = getDocResource({
@@ -68,168 +59,194 @@ const markAsRead = (row, togglePopover) => {
 		whitelistedMethods: {
 			markNotificationAsRead: 'mark_as_read',
 		},
-	});
+	})
 
 	docres.markNotificationAsRead.submit().then(() => {
 		// requests tab needs to show both read/unread
 		// so dont set local state!!!
 		if (row.type !== 'Support Access') {
-			if (row.read === 0) unreadNotificationsCount.setData((data) => data - 1);
+			if (row.read === 0) unreadNotificationsCount.setData((data) => data - 1)
 
 			resource.setData((data) => {
-				const newData = data.filter((d) => d.name !== row.name);
-				resource.originalData = newData;
-				return newData;
-			});
+				const newData = data.filter((d) => d.name !== row.name)
+				resource.originalData = newData
+				return newData
+			})
 		}
 
 		if (row.type === 'Support Access') {
 			if (row.read === 0)
-				unreadSupportNotificationsCount.setData((data) => data - 1);
+				unreadSupportNotificationsCount.setData((data) => data - 1)
 
-			openSupportAccess(null, row.document_name);
+			openSupportAccess(null, row.document_name)
 		}
 
 		if (row.route && row.type !== 'Support Access') {
-			togglePopover();
-			router.push('/' + row.route);
+			togglePopover()
+			router.push('/' + row.route)
 		}
-	});
-};
+	})
+}
 
 const markAllAsRead = (togglePopover) => {
-	toast.promise(
-		frappeRequest({
-			url: '/api/method/press.api.notifications.mark_all_notifications_as_read',
-		}),
-		{
-			success: () => {
-				resource.reload();
-				togglePopover();
+	toast.promise(markAllNotificationsAsRead.submit(), {
+		success: () => {
+			resource.reload()
+			togglePopover()
 
-				return 'All notifications marked as read';
-			},
-			loading: 'Marking all notifications as read...',
-			error: (error) =>
-				error.messages?.length ? error.messages.join('\n') : error.message,
+			return 'All notifications marked as read'
 		},
-	);
-};
+		loading: 'Marking all notifications as read...',
+		error: (error) =>
+			error.messages?.length ? error.messages.join('\n') : error.message,
+	})
+}
 
 const openSupportAccess = (e, name) => {
-	e?.stopPropagation();
+	e?.stopPropagation()
 	renderDialog(
 		h(SupportAccessDialog, {
 			name,
 		}),
-	);
-};
+	)
+}
 
 // tile icons & classes
-const icons = {
-	'Site Update': LucideRefreshCw,
-	'Site Migrate': LucideArrowUpCircle,
-	'Version Upgrade': LucideArrowUpCircle,
-	'Bench Deploy': LucideRocket,
-	'Site Recovery': LucideShieldCheck,
-	'Agent Job Failure': LucideAlertTriangle,
-	'Downtime/Performance': LucideActivity,
-	'Support Access': LucideKey,
-	'Auto Scale': LucideTrendingUp,
-};
+const iconCss = {
+	'Site Update': {
+		icon: LucideRefreshCw,
+		txt: 'text-ink-green-2',
+		bg: 'bg-surface-green-1',
+	},
+	'Site Migrate': {
+		icon: LucideArrowUpCircle,
+		txt: 'text-ink-green-2',
+		bg: 'bg-surface-green-1',
+	},
+	'Version Upgrade': {
+		icon: LucideArrowUpCircle,
+		txt: 'text-ink-green-2',
+		bg: 'bg-surface-green-1',
+	},
+	'Bench Deploy': {
+		icon: LucideRocket,
+		txt: 'text-ink-green-2',
+		bg: 'bg-surface-green-1',
+	},
+	'Site Recovery': {
+		icon: LucideShieldCheck,
+		txt: 'text-ink-green-2',
+		bg: 'bg-surface-green-1',
+	},
+	'Agent Job Failure': {
+		icon: LucideAlertTriangle,
+		txt: 'text-ink-red-4',
+		bg: 'bg-surface-red-1',
+	},
+	'Downtime/Performance': {
+		icon: LucideActivity,
+		txt: 'text-ink-red-4',
+		bg: 'bg-surface-red-1',
+	},
+	'Support Access': {
+		icon: LucideKey,
+		txt: 'text-ink-amber-3',
+		bg: 'bg-surface-amber-1',
+	},
+	'Auto Scale': {
+		icon: LucideTrendingUp,
+		txt: 'text-ink-red-4',
+		bg: 'bg-surface-red-1',
+	},
+	'Resource Access': {
+		icon: LucideShieldAlert,
+		txt: 'text-ink-amber-3',
+		bg: 'bg-surface-amber-1',
+	},
+}
 
-const iconColors = {
-	'Site Update': 'text-ink-green-2',
-	'Site Migrate': 'text-ink-green-2',
-	'Version Upgrade': 'text-ink-green-2',
-	'Bench Deploy': 'text-ink-green-2',
-	'Site Recovery': 'text-ink-green-2',
-	'Agent Job Failure': 'text-ink-red-4',
-	'Downtime/Performance': 'text-ink-red-4',
-	'Support Access': 'text-ink-amber-3',
-	'Auto Scale': 'text-ink-red-4',
-};
+const classCss = {
+	Error: {
+		txt: 'text-ink-red-4',
+		bg: 'bg-surface-red-1',
+	},
+	Warning: {
+		txt: 'text-ink-amber-3',
+		bg: 'bg-surface-amber-1',
+	},
+}
 
-const iconBgColors = {
-	'Site Update': 'bg-surface-green-1',
-	'Site Migrate': 'bg-surface-green-1',
-	'Version Upgrade': 'bg-surface-green-1',
-	'Bench Deploy': 'bg-surface-green-1',
-	'Site Recovery': 'bg-surface-green-1',
-	'Agent Job Failure': 'bg-surface-red-1',
-	'Downtime/Performance': 'bg-surface-red-1',
-	'Support Access': 'bg-surface-amber-1',
-	'Auto Scale': 'bg-surface-red-1',
-};
+const tileCss = (notification) => ({
+	icon: LucideCircleAlert,
+	txt: 'text-ink-gray-6',
+	bg: 'bg-surface-gray-1',
+	...iconCss[notification.type],
+	...classCss[notification.class],
+})
 
 // Reload resource on tab switch
-const activeTab = ref(0);
+const activeTab = ref(0)
 
 watch(activeTab, (x) => {
-	const filters: any = {};
+	const filters: any = {}
 	if (x == 0) {
 		//
 	} else if (x == 1) {
-		filters.type = 'Support Access';
-		delete filters.read;
+		filters.type = 'Support Access'
+		delete filters.read
 	} else {
-		filters.read = 'Unread';
+		filters.read = 'Unread'
 	}
 
-	resource.update({ filters, start: 0, pageLength: 10 });
-	resource.reload();
-});
+	resource.update({ filters, start: 0, pageLength: 10 })
+	resource.reload()
+})
 
 const tabs = [
 	{ label: 'All', icon: LucideRows2 },
 	{ label: 'Requests', icon: LucideKeySquare },
 	{ label: 'Unread', icon: LucideMessageSquareDot },
-];
+]
+
+const stopIfLink = (event) => {
+	if (event.target.closest('a')) event.stopPropagation()
+}
+
+useRealtimeNotifs((data) => {
+	if (data.team === team.doc.name) resource.reload()
+})
 </script>
 
 <template>
 	<Popover
-		:placement="$isMobile ? 'top-start' : 'right-start'"
-		popover-class="-mt-[16%] md:-mt-2"
+		:placement="isMobile() ? 'top-start' : 'right-start'"
+		popover-class="-mt-[15%] md:-mt-2.5"
 	>
 		<!-- sidebar item -->
 		<template #target="{ togglePopover }">
-			<button
+			<Item
+				is="BUTTON"
+				v-bind="$attrs"
 				aria-label="Notifications btn"
+				name="Notifications"
 				@click="togglePopover"
-				class="flex items-center rounded px-2 py-1.5 text-ink-gray-6 transition gap-2 hover:bg-surface-gray-2 w-full"
-				:class="[
-					item.disabled ? 'pointer-events-none opacity-50' : '',
-					$attrs.class,
-				]"
+				:suffix="unreadNotificationsCount.data > 99 ? '99+': unreadNotificationsCount.data"
 			>
-				<span class="flex relative">
-					<LucideBell class="size-4 text-ink-gray-6" />
-					<span
-						v-if="unreadNotificationsCount.data > 0"
-						class="size-1 bg-surface-blue-3 rounded-full absolute right-0 -top-0.5"
-					/>
-				</span>
-
-				<span class="text-sm flex-1 text-left">{{ item.name }}</span>
-
-				<span
-					class="text-xs text-ink-gray-6"
-					v-if="unreadNotificationsCount.data > 0"
-				>
-					{{
-						unreadNotificationsCount.data > 99
-							? '99+'
-							: unreadNotificationsCount.data
-					}}
-				</span>
-			</button>
+				<template #prefix>
+					<span class="flex relative">
+						<LucideBell class="size-4 text-ink-gray-6" />
+						<span
+							v-if="unreadNotificationsCount.data > 0"
+							class="size-1 bg-surface-blue-3 rounded-full absolute right-0 -top-0.5"
+						/>
+					</span>
+				</template>
+			</Item>
 		</template>
 
-		<!-- floating drawer  -->
 		<template #body="{ togglePopover }">
 			<div
-				class="text-ink-gray-9 bg-white h-screen -ml-2.5 w-screen md:ml-2 shadow-xl md:w-[430px] flex flex-col"
+				class="text-ink-gray-9 bg-surface-white h-screen -ml-2.5 w-screen md:ml-2 shadow-xl md:w-[430px] flex flex-col dark:border-x"
 			>
 				<!-- header -->
 				<div class="text-base flex items-center py-2 pl-4 pr-2 border-b">
@@ -257,54 +274,54 @@ const tabs = [
 							class="w-full flex items-center gap-2 py-2 text-ink-gray-5 aria-selected:text-ink-gray-9"
 						>
 							<span class="text-sm">{{ tab.label }}</span>
-							<Badge v-if="tab.label != 'All'">{{
-								tab.label == 'Unread'
-									? unreadNotificationsCount.data
-									: unreadSupportNotificationsCount.data
-							}}</Badge>
+							<Badge v-if="tab.label != 'All'"
+								>{{ tab.label == 'Unread'
+                  ? unreadNotificationsCount.data
+                  : unreadSupportNotificationsCount.data }}</Badge
+							>
 						</button>
 					</template>
 				</Tabs>
 
 				<!-- body -->
-				<Scrollbar ref="scrollRef" v-if="resource.data.length > 0">
+				<Scrollbar
+					ref="scrollRef"
+					v-if="resource?.data?.length > 0"
+					class="max-h-[67%] md:max-h-full"
+				>
+					<!-- notif tiles = icon + info -->
 					<div
 						v-for="x in resource.data"
-						class="[&_b]:font-semibold p-4 flex gap-4 items-center relative cursor-pointer border-b last:border-0 hover:bg-surface-gray-1"
+						class="[&_b]:font-semibold [&_a]:underline p-2 md:p-4 flex gap-4 items-center relative cursor-pointer border-b last:border-0 hover:bg-surface-gray-1"
 						@click="markAsRead(x, togglePopover)"
 						title="Click to mark as read"
 					>
 						<!-- type icon -->
 						<div
-							class="size-8 flex-shrink-0 flex items-center p-2 rounded mb-auto mt-1 relative"
-							:class="[iconBgColors[x.type] || 'bg-surface-gray-1']"
+							class="size-8 flex-shrink-0 flex items-center p-2 rounded mb-auto mt-1 relative
+              dark:bg-surface-gray-1"
+							:class="tileCss(x).bg"
 						>
 							<span
 								v-if="x.read == 0"
-								class="p-0.5 border ring-outline-gray-2 ring-1 bg-surface-gray-7 absolute rounded top-0 left-0"
+								class="p-0.5 ring-outline-gray-2 ring-2 bg-surface-gray-7 absolute rounded top-0 left-0"
 							/>
 							<component
-								:is="icons[x.type] || LucideCircleAlert"
+								:is="tileCss(x).icon"
 								class="size-4"
-								:class="iconColors[x.type] || 'text-ink-gray-6'"
+								:class="tileCss(x).txt"
 							/>
 						</div>
 
+						<!-- info -->
 						<div
 							class="text-base leading-relaxed flex flex-wrap gap-2 w-full min-w-0"
 						>
-							<div class="flex">
-								<p v-html="formatHtml(x.message)" class="w-full" />
-								<Button
-									v-if="x.type == 'Support Access'"
-									tooltip="Support Access actions"
-									variant="ghost"
-									class="mb-auto"
-									@click="(e) => openSupportAccess(e, x.document_name)"
-									><template #icon>
-										<LucideChevronRight class="size-3.5" /> </template
-								></Button>
-							</div>
+							<p
+								v-html="sanitizeHtml(x.message)"
+								class="w-full [overflow-wrap:anywhere]"
+								@click="stopIfLink"
+							/>
 
 							<Badge class="text-xs mr-auto">
 								{{ x.title }}
@@ -318,9 +335,11 @@ const tabs = [
 								</Tooltip>
 							</Badge>
 
-							<span class="text-ink-gray-5 text-xs">
-								{{ dayjsLocal(x.creation).fromNow() }}
-							</span>
+							<Tooltip :text="dayjsLocal(x.creation).format('LLLL')">
+								<span class="text-ink-gray-5 text-xs">
+									{{ dayjsLocal(x.creation).fromNow() }}
+								</span>
+							</Tooltip>
 						</div>
 					</div>
 				</Scrollbar>

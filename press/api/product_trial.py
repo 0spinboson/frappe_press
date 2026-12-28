@@ -10,9 +10,9 @@ import frappe.utils
 from frappe.rate_limiter import rate_limit
 
 from press.api.account import get_account_request_from_key
+from press.overrides import login_after_signup
 from press.press.doctype.team.team import Team
 from press.saas.doctype.product_trial.product_trial import ProductTrial, send_verification_mail_for_login
-from press.utils.telemetry import capture
 
 
 def _get_active_site(product: str, team: str | None) -> str | None:
@@ -104,9 +104,13 @@ def get_account_request_for_product_signup():
 def setup_account(key: str, country: str | None = None):
 	ar = get_account_request_from_key(key)
 	if not ar:
-		frappe.throw("Invalid or Expired Key")
+		frappe.throw(
+			"This link is invalid or has expired. Please start the sign-up again to receive a new link."
+		)
 	if not ar.product_trial:
-		frappe.throw("Invalid Product Trial")
+		frappe.throw(
+			"This sign-up link isn't tied to a product trial. Please start again from the product's trial page."
+		)
 
 	if country:
 		ar.country = country
@@ -135,11 +139,10 @@ def setup_account(key: str, country: str | None = None):
 			is_us_eu=ar.is_us_eu,
 			user_exists=is_user_exists,
 		)
-	# Telemetry: Created account
-	capture("completed_signup", "fc_product_trial", ar.email)
 	# login
 	frappe.set_user(ar.email)
-	frappe.local.login_manager.login_as(ar.email)
+	if login_route := login_after_signup(ar.email):
+		return {"account_request": ar.name, "location": login_route}
 	if _get_active_site(ar.product_trial, team.name):
 		return {
 			"account_request": ar.name,
@@ -226,7 +229,7 @@ def get_request(product: str, account_request: str | None = None) -> dict:
 	domain = frappe.db.get_value("Product Trial", product, "domain")
 	prefilled_subdomain = product_trial.get_prefilled_subdomain(account_request)
 	cluster_domains = frappe.db.get_all(
-		"Root Domain", {"name": ("like", f"%.{domain}")}, ["name", "default_cluster as cluster"]
+		"Root Domain", {"name": ("like", f"%.{domain}"), "enabled": 1}, ["name", "default_cluster as cluster"]
 	)
 
 	cluster_domain = find(

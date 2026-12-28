@@ -10,11 +10,13 @@ from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
 import frappe
+from frappe import _
 from frappe.core.utils import find
 from frappe.model.document import Document
 
 from press.press.doctype.ansible_console.ansible_console import AnsibleAdHoc
 from press.press.doctype.virtual_machine.virtual_machine import SERIES_TO_SERVER_TYPE
+from press.utils.resource_deletion import ensure_resource_deletion_allowed
 
 if TYPE_CHECKING:
 	from press.infrastructure.doctype.virtual_machine_migration_step.virtual_machine_migration_step import (
@@ -70,6 +72,8 @@ class VirtualMachineMigration(Document):
 	def before_insert(self):
 		self.server_type: Literal["Database Server", "Server"] = self.machine.get_server().doctype
 		self.validate_aws_only()
+		# The last steps terminate the old machine, so a block would leave the server stopped
+		ensure_resource_deletion_allowed(_("The old machine of this server"))
 		self.validate_existing_migration()
 		self.add_steps()
 		self.add_volumes()
@@ -254,7 +258,9 @@ class VirtualMachineMigration(Document):
 
 	def validate_aws_only(self):
 		if self.machine.cloud_provider != "AWS EC2":
-			frappe.throw("This feature is only available for AWS EC2")
+			frappe.throw(
+				"This feature is only available for servers hosted on AWS EC2. Please use an AWS EC2 server to continue."
+			)
 
 	def validate_existing_migration(self):
 		if existing := frappe.get_all(
@@ -538,8 +544,10 @@ class VirtualMachineMigration(Document):
 		"Update bind mount permissions"
 		# linux uid / gid might not be the same in the new machine
 		for mount in self.bind_mounts:
+			# Image layers under docker's data dir are owned by container uids, so only fix the top dir
+			recursive = "" if mount.source_mount_point.rstrip("/").endswith("/var/lib/docker") else "-R "
 			commands = [
-				f"chown -R {mount.mount_point_owner}:{mount.mount_point_group} {mount.source_mount_point}",
+				f"chown {recursive}{mount.mount_point_owner}:{mount.mount_point_group} {mount.source_mount_point}",
 				# The dependent service might have failed. Start it
 				f"systemctl start {mount.service}",
 			]
@@ -610,10 +618,13 @@ class VirtualMachineMigration(Document):
 			self.succeed()
 			return
 
+		# Steps like a recursive chown of the benches dir outlast the default queue's 5 minute timeout
 		frappe.enqueue_doc(
 			self.doctype,
 			self.name,
 			"execute_step",
+			queue="long",
+			timeout=3600,
 			step_name=next_step.name,
 			enqueue_after_commit=True,
 			at_front=True,

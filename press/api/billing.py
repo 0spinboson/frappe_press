@@ -5,22 +5,30 @@ from __future__ import annotations
 from itertools import groupby
 
 import frappe
+import razorpay
+import stripe as stripe_sdk
 from frappe import _  # Import this for translation functionality
 from frappe.core.utils import find
-from frappe.utils import fmt_money, get_request_site_address
+from frappe.utils import flt, fmt_money, get_request_site_address
 
 from press.api.regional_payments.mpesa.utils import (
+	PAID,
+	UNPAID,
 	create_invoice_partner_site,
 	create_payment_partner_transaction,
 	fetch_param_value,
+	get_business_shortcode,
 	get_details_from_request_log,
+	get_mpesa_connector,
 	get_mpesa_setup_for_team,
+	get_payment_amounts,
 	get_payment_gateway,
 	sanitize_mobile_number,
+	stk_push_payment_state,
 	update_tax_id_or_phone_no,
 )
 from press.guards import role_guard
-from press.press.doctype.mpesa_setup.mpesa_connector import MpesaConnector
+from press.press.doctype.invoice_item.invoice_item import get_item_description
 from press.press.doctype.team.team import (
 	_enqueue_finalize_unpaid_invoices_for_team,
 	has_unsettled_invoices,
@@ -38,8 +46,7 @@ from press.utils.billing import (
 	validate_gstin_check_digit,
 )
 from press.utils.mpesa_utils import create_mpesa_request_log
-
-# from press.press.doctype.paymob_callback_log.paymob_callback_log import create_payment_partner_transaction
+from press.utils.telemetry import capture_pulse
 
 
 @frappe.whitelist()
@@ -75,6 +82,60 @@ def upcoming_invoice():
 def get_balance_credit():
 	team = get_current_team(True)
 	return team.get_balance()
+
+
+@frappe.whitelist()
+@role_guard.api("billing")
+def subscriptions():
+	"""Active subscriptions owned by the current team, grouped by type, for the
+	billing Subscriptions tab: sites, servers, and marketplace apps (with the
+	sites each app is installed on)."""
+	team = get_current_team()
+
+	rows = frappe.get_all(
+		"Subscription",
+		filters={
+			"team": team,
+			"enabled": 1,
+			"document_type": ("in", ["Site", "Server"]),
+		},
+		fields=["document_type", "document_name", "plan"],
+		order_by="document_name asc",
+	)
+	sites = [{"name": r.document_name, "plan": r.plan} for r in rows if r.document_type == "Site"]
+	servers = [{"name": r.document_name, "plan": r.plan} for r in rows if r.document_type == "Server"]
+
+	app_rows = frappe.get_all(
+		"Marketplace App Subscription",
+		filters={"team": team, "status": "Active"},
+		fields=["app", "plan", "site"],
+		order_by="app asc",
+	)
+	apps_by_name: dict[str, dict] = {}
+	for row in app_rows:
+		app = apps_by_name.setdefault(
+			row.app,
+			{"name": row.app, "title": None, "plan": row.plan, "sites": []},
+		)
+		if row.site:
+			app["sites"].append(row.site)
+
+	titles = dict(
+		frappe.get_all(
+			"Marketplace App",
+			filters={"name": ("in", list(apps_by_name))},
+			fields=["name", "title"],
+			as_list=True,
+		)
+	)
+	for name, app in apps_by_name.items():
+		app["title"] = titles.get(name) or name
+
+	return {
+		"sites": sites,
+		"servers": servers,
+		"marketplace_apps": list(apps_by_name.values()),
+	}
 
 
 @frappe.whitelist()
@@ -235,7 +296,7 @@ def fetch_invoice_items(invoice):
 			"Only team owners and members are permitted to download Invoice. Please contact your team admin."
 		)
 
-	return frappe.get_all(
+	items = frappe.get_all(
 		"Invoice Item",
 		{"parent": invoice, "parenttype": "Invoice"},
 		[
@@ -250,6 +311,13 @@ def fetch_invoice_items(invoice):
 			"site",
 		],
 	)
+
+	# A draft invoice has no stored descriptions. They are written at finalize.
+	for item in items:
+		if not item.description:
+			item.description = get_item_description(item)
+
+	return items
 
 
 @frappe.whitelist()
@@ -299,80 +367,36 @@ def create_payment_intent_for_buying_credits(amount):
 
 	amount = round(amount, 2)
 	stripe = get_stripe()
-	intent = stripe.PaymentIntent.create(
-		amount=int(amount * 100),
-		currency=team.currency.lower(),
-		customer=team.stripe_customer_id,
-		description="Prepaid Credits",
-		metadata=metadata,
-		payment_method_options={
-			"card": {
-				"request_three_d_secure": "any" if team.is_trusted_team else "automatic",
-			}
+	try:
+		intent = stripe.PaymentIntent.create(
+			amount=int(amount * 100),
+			currency=team.currency.lower(),
+			customer=team.stripe_customer_id,
+			description="Prepaid Credits",
+			metadata=metadata,
+			payment_method_options={
+				"card": {
+					"request_three_d_secure": "any" if team.is_trusted_team else "automatic",
+				}
+			},
+		)
+	except stripe_sdk.error.InvalidRequestError as e:
+		if e.code == "amount_too_large":
+			frappe.throw(e.user_message)
+		raise
+	capture_pulse(
+		"prepaid_credits_purchase_attempted",
+		{
+			"team": team.name,
+			"amount": amount,
+			"currency": team.currency,
+			"intent_id": intent["id"],
 		},
 	)
 	return {
 		"client_secret": intent["client_secret"],
 		"publishable_key": get_publishable_key(),
 	}
-
-
-@frappe.whitelist()
-@role_guard.api("billing")
-def create_payment_intent_for_prepaid_app(amount, metadata):
-	stripe = get_stripe()
-	team = get_current_team(True)
-	payment_method = frappe.get_value(
-		"Stripe Payment Method", team.default_payment_method, "stripe_payment_method_id"
-	)
-	try:
-		if not payment_method:
-			intent = stripe.PaymentIntent.create(
-				amount=amount * 100,
-				currency=team.currency.lower(),
-				customer=team.stripe_customer_id,
-				description="Prepaid App Purchase",
-				metadata=metadata,
-			)
-		else:
-			intent = stripe.PaymentIntent.create(
-				amount=amount * 100,
-				currency=team.currency.lower(),
-				customer=team.stripe_customer_id,
-				description="Prepaid App Purchase",
-				off_session=True,
-				confirm=True,
-				metadata=metadata,
-				payment_method=payment_method,
-				payment_method_options={"card": {"request_three_d_secure": "any"}},
-			)
-
-		return {
-			"payment_method": payment_method,
-			"client_secret": intent["client_secret"],
-			"publishable_key": get_publishable_key(),
-		}
-	except stripe.error.CardError as e:
-		err = e.error
-		if err.code == "authentication_required":
-			# Bring the customer back on-session to authenticate the purchase
-			return {
-				"error": "authentication_required",
-				"payment_method": err.payment_method.id,
-				"amount": amount,
-				"card": err.payment_method.card,
-				"publishable_key": get_publishable_key(),
-				"client_secret": err.payment_intent.client_secret,
-			}
-		if err.code:
-			# The card was declined for other reasons (e.g. insufficient funds)
-			# Bring the customer back on-session to ask them for a new payment method
-			return {
-				"error": err.code,
-				"payment_method": err.payment_method.id,
-				"publishable_key": get_publishable_key(),
-				"client_secret": err.payment_intent.client_secret,
-			}
 
 
 @frappe.whitelist()
@@ -443,6 +467,7 @@ def get_unpaid_invoices():
 			"team": team,
 			"status": "Unpaid",
 			"type": "Subscription",
+			"docstatus": ("!=", 2),
 		},
 		["name", "status", "period_end", "currency", "amount_due", "total", "stripe_invoice_url"],
 		order_by="creation asc",
@@ -463,8 +488,6 @@ def change_payment_mode(mode):
 			{"enabled": 1, "erpnext_partner": 1, "partner_email": team.partner_email},
 			"name",
 		)
-	if team.billing_team and mode != "Paid By Partner":
-		team.billing_team = ""
 	team.save()
 	return
 
@@ -863,6 +886,7 @@ def create_razorpay_order(amount, transaction_type, doc_name=None) -> dict | Non
 	)
 
 	amount = round(amount, 2)
+	_validate_razorpay_order_limit(amount, team.currency)
 	data = {
 		"amount": int(amount * 100),
 		"currency": team.currency,
@@ -875,7 +899,11 @@ def create_razorpay_order(amount, transaction_type, doc_name=None) -> dict | Non
 	}
 
 	client = get_razorpay_client()
-	order = client.order.create(data=data)
+	try:
+		order = client.order.create(data=data)
+	except razorpay.errors.BadRequestError as e:
+		frappe.log_error(title="Razorpay order rejected", defer_insert=True)
+		frappe.throw(_("Razorpay could not create this order: {0}").format(e))
 
 	payment_record = frappe.get_doc(
 		{
@@ -893,6 +921,16 @@ def create_razorpay_order(amount, transaction_type, doc_name=None) -> dict | Non
 	}
 
 
+def _validate_razorpay_order_limit(amount, currency):
+	limit = frappe.db.get_single_value("Press Settings", "razorpay_max_order_amount_inr")
+	if currency == "INR" and limit and amount > limit:
+		frappe.throw(
+			_(
+				"The total of {0} including GST is more than the {1} Razorpay accepts in one transaction. Please pay a smaller amount."
+			).format(fmt_money(amount, currency=currency), fmt_money(limit, currency=currency))
+		)
+
+
 def _validate_razorpay_order_type(transaction_type, amount, doc_name, currency):
 	if transaction_type == "Prepaid Credits":
 		_validate_prepaid_credits(amount, currency)
@@ -904,6 +942,10 @@ def _validate_razorpay_order_type(transaction_type, amount, doc_name, currency):
 
 def _validate_prepaid_credits(amount, currency):
 	minimum_amount = 100 if currency == "INR" else 5
+	# A paying team may settle a smaller unpaid amount
+	unpaid_amount = flt(total_unpaid_amount(), 2)
+	if unpaid_amount > 0:
+		minimum_amount = min(minimum_amount, unpaid_amount)
 	if amount < minimum_amount:
 		currency_symbol = "₹" if currency == "INR" else "$"
 		frappe.throw(
@@ -961,6 +1003,9 @@ def handle_razorpay_payment_success(response):
 		{"order_id": response.get("razorpay_order_id")},
 		for_update=True,
 	)
+	if payment_record.status == "Captured":
+		return
+
 	payment_record.update(
 		{
 			"payment_id": response.get("razorpay_payment_id"),
@@ -979,6 +1024,8 @@ def handle_razorpay_payment_failed(response):
 		{"order_id": response["error"]["metadata"].get("order_id")},
 		for_update=True,
 	)
+	if payment_record.status == "Captured":
+		return
 
 	payment_record.payment_id = response["error"]["metadata"].get("payment_id")
 	payment_record.status = "Failed"
@@ -1053,20 +1100,11 @@ def generate_stk_push(**kwargs):
 		callback_url = (
 			get_request_site_address(True) + "/api/method/press.api.billing.verify_m_pesa_transaction"
 		)
-		env = "production" if not mpesa_setup.sandbox else "sandbox"
-		# for sandbox, business shortcode is same as till number
-		business_shortcode = (
-			mpesa_setup.business_shortcode if env == "production" else mpesa_setup.till_number
-		)
-		connector = MpesaConnector(
-			env=env,
-			app_key=mpesa_setup.consumer_key,
-			app_secret=mpesa_setup.get_password("consumer_secret"),
-		)
+		connector = get_mpesa_connector(mpesa_setup)
 
 		mobile_number = sanitize_mobile_number(args.sender)
 		response = connector.stk_push(
-			business_shortcode=business_shortcode,
+			business_shortcode=get_business_shortcode(mpesa_setup),
 			amount=args.amount_with_tax,
 			passcode=mpesa_setup.get_password("pass_key"),
 			callback_url=callback_url,
@@ -1113,20 +1151,9 @@ def handle_transaction_result(transaction_response, integration_request):
 
 	result_code = transaction_response.get("ResultCode")
 	status = None
-	current_user = frappe.session.user
 
 	if result_code == 0:
-		try:
-			frappe.set_user("Administrator")  # To create BT and Invoice
-			status = "Completed"
-			create_mpesa_request_log(
-				transaction_response, "Host", "Mpesa Express", integration_request, None, status
-			)
-
-			create_mpesa_payment_record(transaction_response)
-		except Exception as e:
-			frappe.set_user(current_user)  # reset to current user
-			frappe.log_error(f"Mpesa: Transaction failed with error {e}")
+		status = handle_success_callback(transaction_response, integration_request)
 
 	elif result_code == 1037:  # User unreachable (Phone off or timeout)
 		status = "Failed"
@@ -1151,18 +1178,52 @@ def handle_transaction_result(transaction_response, integration_request):
 	return status
 
 
+def handle_success_callback(transaction_response, integration_request):
+	"""The callback is unauthenticated, so credit only what Mpesa itself confirms."""
+	state, query_response = stk_push_payment_state(integration_request)
+	if state == PAID:
+		return credit_confirmed_payment(transaction_response, integration_request)
+
+	# Mpesa may still be processing; confirm_authorized_callbacks asks again later
+	status = "Failed" if state == UNPAID else "Authorized"
+	create_mpesa_request_log(
+		transaction_response,
+		"Host",
+		"Mpesa Express",
+		integration_request,
+		None,
+		status,
+		output=query_response,
+	)
+	if state == UNPAID:
+		frappe.log_error(f"Mpesa: Callback claimed success but Mpesa did not confirm {integration_request}")
+	return status
+
+
+def credit_confirmed_payment(transaction_response, integration_request):
+	current_user = frappe.session.user
+	try:
+		frappe.set_user("Administrator")  # To create BT and Invoice
+		create_mpesa_request_log(
+			transaction_response, "Host", "Mpesa Express", integration_request, None, "Completed"
+		)
+		create_mpesa_payment_record(transaction_response)
+	except Exception as e:
+		frappe.set_user(current_user)  # reset to current user
+		frappe.log_error(f"Mpesa: Transaction failed with error {e}")
+	return "Completed"
+
+
 @frappe.whitelist()
 @role_guard.api("billing")
 def request_for_payment(**kwargs):
 	"""request for payments"""
 	team = get_current_team()
 
-	kwargs.setdefault("team", team)
-	args = frappe._dict(kwargs)
+	args = frappe._dict(kwargs, team=team)
+	args.update(get_payment_amounts(args.request_amount, args.partner))
 	update_tax_id_or_phone_no(team, args.tax_id, args.phone_number)
 
-	amount = args.request_amount
-	args.request_amount = frappe.utils.rounded(amount, 2)
 	response = frappe._dict(generate_stk_push(**args))
 	handle_api_mpesa_response("CheckoutRequestID", args, response)
 
@@ -1551,3 +1612,66 @@ def _get_usage_records_total_for_date_range(team: str, start_date, end_date):
 	)
 
 	return total_amount[0] or 0
+
+
+@frappe.whitelist()
+@role_guard.api("billing")
+def team_tiers():
+	"""Return all Team Tiers along with the current team's tier and qualification metrics."""
+	team = get_current_team(True)
+
+	tiers = frappe.get_all(
+		"Team Tier",
+		fields=["name", "tier", "amount", "paying_user_since", "last_invoice_amount"],
+		order_by="amount asc",
+	)
+
+	# Compute the team's paying-user duration (in months) and last paid subscription invoice amount
+	first_paid_invoice = frappe.get_all(
+		"Invoice",
+		filters={
+			"team": team.name,
+			"type": "Subscription",
+			"docstatus": 1,
+			"status": "Paid",
+		},
+		fields=["creation"],
+		order_by="creation asc",
+		limit=1,
+	)
+
+	paying_since_months = 0
+	if first_paid_invoice:
+		from frappe.utils import getdate, month_diff
+
+		paying_since_months = month_diff(getdate(), getdate(first_paid_invoice[0].creation)) - 1
+		if paying_since_months < 0:
+			paying_since_months = 0
+
+	last_paid_invoice = frappe.get_all(
+		"Invoice",
+		filters={
+			"team": team.name,
+			"type": "Subscription",
+			"docstatus": 1,
+			"status": "Paid",
+		},
+		fields=["total"],
+		order_by="creation desc",
+		limit=1,
+	)
+	last_invoice_amount = last_paid_invoice[0].total if last_paid_invoice else 0
+
+	has_payment_method = bool(team.payment_mode) or team.get_balance() > 0
+
+	return {
+		"tiers": tiers,
+		"current_tier": team.tier,
+		"spending_limit": team.spending_limit,
+		"currency": team.currency,
+		"team_metrics": {
+			"paying_since_months": paying_since_months,
+			"last_invoice_amount": last_invoice_amount,
+			"has_payment_method": has_payment_method,
+		},
+	}

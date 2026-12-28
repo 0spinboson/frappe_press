@@ -8,7 +8,9 @@ import re
 # Copyright (c) 2021, Frappe and contributors
 # For license information, please see license.txt
 import shlex
+import shutil
 import subprocess
+import tempfile
 import typing
 from datetime import datetime, timedelta
 from subprocess import Popen
@@ -44,6 +46,9 @@ DISTUTILS_SUPPORTED_VERSION = semantic_version.SimpleSpec("<3.12")
 if typing.TYPE_CHECKING:
 	from press.press.doctype.deploy_candidate_build.deploy_candidate_build import DeployCandidateBuild
 	from press.press.doctype.release_group.release_group import ReleaseGroup
+	from press.press.doctype.ssh_certificate_authority.ssh_certificate_authority import (
+		SSHCertificateAuthority,
+	)
 
 
 class DeployCandidate(Document):
@@ -211,7 +216,9 @@ class DeployCandidate(Document):
 		servers = [server_ref.server for server_ref in self.release_group.servers]
 
 		if frappe.get_value("Server", {"name": ("in", servers)}, "stop_deployments"):
-			frappe.throw("Deployments on this server are currently halted!")
+			frappe.throw(
+				"Deployments on this server are currently halted. Please resume deployments for the server, or try again later."
+			)
 
 		kwargs.update(
 			{"doctype": "Deploy Candidate Build", "deploy_candidate": self.name},
@@ -235,6 +242,18 @@ class DeployCandidate(Document):
 		)
 		deploy_candidate_build.insert()
 		return dict(error=False, message=deploy_candidate_build.name)
+
+	@frappe.whitelist()
+	def trigger_patch_deploy(self, ignore_permissions: bool = False):
+		if is_suspended():
+			return dict(
+				error=True,
+				message="Builds are currently suspended. Please try again later.",
+			)
+
+		deploy_candidate_build = self.create_build(no_cache=False, deploy_after_build=True, patch_build=True)
+		deploy_candidate_build.insert(ignore_permissions=ignore_permissions)
+		return {"error": False, "name": deploy_candidate_build.name}
 
 	@frappe.whitelist()
 	def schedule_build_and_deploy(
@@ -308,68 +327,71 @@ class DeployCandidate(Document):
 		if return_code:
 			raise subprocess.CalledProcessError(return_code, command)
 
-	def generate_ssh_keys(self, build_directory: str):
+	def generate_ssh_keys(self):
 		ca = frappe.db.get_single_value("Press Settings", "ssh_certificate_authority")
 		if not ca:
-			return
+			return None, None
 
 		ca = frappe.get_doc("SSH Certificate Authority", ca)
-		ssh_directory = os.path.join(build_directory, "config", "ssh")
+		tmp_dir = tempfile.mkdtemp()
+		ssh_directory = os.path.join(tmp_dir, "ssh")
+		os.makedirs(ssh_directory)
 
-		self.generate_host_keys(ca, ssh_directory)
-		self.generate_user_keys(ca, ssh_directory)
-
-		ca_public_key = os.path.join(ssh_directory, "ca.pub")
-		with open(ca_public_key, "w") as f:
-			f.write(ca.public_key)
-
-		# Generate authorized principal file
-		principals = os.path.join(ssh_directory, "principals")
-		with open(principals, "w") as f:
-			f.write(f"restrict,pty {self.group}")
-
-	def generate_host_keys(self, ca, ssh_directory):
-		# Generate host keys
-		list(
-			self.run(
-				f"ssh-keygen -C {self.name} -t rsa -b 4096 -N '' -f ssh_host_rsa_key",
-				directory=ssh_directory,
+		try:
+			# Generate host keys and certificate
+			list(
+				self.run(
+					f"ssh-keygen -C {self.name} -t rsa -b 4096 -N '' -f ssh_host_rsa_key",
+					directory=ssh_directory,
+				)
 			)
-		)
+			host_public_key_path = os.path.join(ssh_directory, "ssh_host_rsa_key.pub")
+			ca.sign(self.name, None, "+52w", host_public_key_path, 0, host_key=True)
 
-		# Generate host Certificate
-		host_public_key_path = os.path.join(ssh_directory, "ssh_host_rsa_key.pub")
-		ca.sign(self.name, None, "+52w", host_public_key_path, 0, host_key=True)
-
-	def generate_user_keys(self, ca, ssh_directory):
-		# Generate user keys
-		list(
-			self.run(
-				f"ssh-keygen -C {self.name} -t rsa -b 4096 -N '' -f id_rsa",
-				directory=ssh_directory,
+			# Generate user keys and certificate
+			list(
+				self.run(
+					f"ssh-keygen -C {self.name} -t rsa -b 4096 -N '' -f id_rsa",
+					directory=ssh_directory,
+				)
 			)
-		)
+			user_public_key_path = os.path.join(ssh_directory, "id_rsa.pub")
+			ca.sign(self.name, [self.group], "+52w", user_public_key_path, 0)
 
-		# Generate user certificates
-		user_public_key_path = os.path.join(ssh_directory, "id_rsa.pub")
-		ca.sign(self.name, [self.group], "+52w", user_public_key_path, 0)
+			# Read all generated files before cleanup
+			with open(os.path.join(ssh_directory, "ssh_host_rsa_key")) as f:
+				host_private_key = f.read()
+			with open(host_public_key_path) as f:
+				host_public_key = f.read()
+			with open(os.path.join(ssh_directory, "ssh_host_rsa_key-cert.pub")) as f:
+				host_certificate = f.read()
 
-		user_private_key_path = os.path.join(ssh_directory, "id_rsa")
-		with open(user_private_key_path) as f:
-			self.user_private_key = f.read()
+			with open(os.path.join(ssh_directory, "id_rsa")) as f:
+				self.user_private_key = f.read()
+			with open(user_public_key_path) as f:
+				self.user_public_key = f.read()
+			with open(os.path.join(ssh_directory, "id_rsa-cert.pub")) as f:
+				self.user_certificate = f.read()
 
-		with open(user_public_key_path) as f:
-			self.user_public_key = f.read()
+			self.save(ignore_permissions=True)
+		finally:
+			shutil.rmtree(tmp_dir)
 
-		user_certificate_path = os.path.join(ssh_directory, "id_rsa-cert.pub")
-		with open(user_certificate_path) as f:
-			self.user_certificate = f.read()
+		user_keys = {
+			"private_key": self.user_private_key,
+			"public_key": self.user_public_key,
+			"certificate": self.user_certificate,
+		}
 
-		self.save(ignore_permissions=True)
-		# Remove user key files
-		os.remove(user_private_key_path)
-		os.remove(user_public_key_path)
-		os.remove(user_certificate_path)
+		host_keys = {
+			"private_key": host_private_key,
+			"public_key": host_public_key,
+			"certificate": host_certificate,
+			"ca_public_key": ca.public_key,
+			"principals": f"restrict,pty {self.group}",
+		}
+
+		return user_keys, host_keys
 
 	def _update_packages(self, pmf: PackageManagerFiles):
 		existing_apt_packages = set()
@@ -384,23 +406,28 @@ class DeployCandidate(Document):
 
 		For Example:
 		```
-		[deploy.dependencies.apt]
-		packages = [
+		[tool.frappe-cloud]
+		apt-dependencies = [
 			"ffmpeg",
 			"libsm6",
 			"libxext6",
 		]
 		```
 
-		For each app, these are grouped together into a single package row.
+		The legacy `[deploy.dependencies.apt]` table with a `packages` key
+		also works. For each app, these are grouped together into a single
+		package row.
 		"""
 		for app in self.apps:
 			pyproject = pmf[app.app]["pyproject"] or {}
-			deps = pyproject.get("deploy", {}).get("dependencies", {})
-			pkgs = deps.get("apt", {}).get("packages", [])
+			# Legacy key, not valid per PEP 518 (only [tool.*] is open to tools)
+			legacy_pkgs = (
+				pyproject.get("deploy", {}).get("dependencies", {}).get("apt", {}).get("packages", [])
+			)
+			tool_pkgs = pyproject.get("tool", {}).get("frappe-cloud", {}).get("apt-dependencies", [])
 
 			app_packages = []
-			for p in pkgs:
+			for p in [*legacy_pkgs, *tool_pkgs]:
 				p = p.strip()
 				if p in existing_apt_packages:
 					continue
@@ -462,6 +489,18 @@ class DeployCandidate(Document):
 			{"parent": self.group, "is_absolute_path": False},
 			["destination"],
 			order_by="idx",
+		)
+
+	def renew_certificate(self, certificate_authority: SSHCertificateAuthority):
+		"""Replace the keys with which the proxy enters the benches of this candidate."""
+		keys = certificate_authority.create_user_keys(self.name, [self.group])
+		# `save` would write the whole keys to the Version log
+		self.db_set(
+			{
+				"user_private_key": keys["id_rsa"],
+				"user_public_key": keys["id_rsa.pub"],
+				"user_certificate": keys["id_rsa-cert.pub"],
+			}
 		)
 
 	def get_certificate(self):
@@ -582,7 +621,7 @@ class DeployCandidate(Document):
 
 			dc.remove(app)
 
-		self.save()
+		dc.save()
 		return dc
 
 	def has_app(self, name: str) -> bool:
@@ -617,6 +656,14 @@ class DeployCandidate(Document):
 		if site_group_deploy:
 			frappe.db.set_value("Site Group Deploy", site_group_deploy, "status", "Bench Deploy Failed")
 
+	def _cancel_version_upgrade_if_exists(self):
+		version_upgrade = frappe.db.get_value(
+			"Version Upgrade",
+			{"destination_group": self.group, "deploy_private_bench": 1, "status": "Pending"},
+		)
+		if version_upgrade:
+			frappe.get_doc("Version Upgrade", version_upgrade).cancel_for_failed_bench_deploy()
+
 
 def can_pull_update(file_paths: list[str]) -> bool:
 	"""
@@ -637,6 +684,9 @@ def pull_update_file_filter(file_path: str) -> bool:
 		"setup.py",
 		# Requires yarn install, build
 		"package.json",
+		"yarn.lock",
+		"package-lock.json",
+		"pnpm-lock.yaml",
 		".vue",
 		".ts",
 		".jsx",
@@ -682,7 +732,7 @@ get_permission_query_conditions = get_permission_query_conditions_for_doctype("D
 
 @frappe.whitelist()
 def toggle_builds(suspend):
-	frappe.only_for("System Manager")
+	frappe.only_for(["System Manager", "Press Release Manager", "Press Support Engineer"])
 	frappe.db.set_single_value("Press Settings", "suspend_builds", suspend)
 
 

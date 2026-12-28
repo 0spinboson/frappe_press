@@ -35,7 +35,7 @@
 								</Button>
 								<Button
 									:loading="$resources.googleLogin.loading"
-									@click="$resources.googleLogin.submit()"
+									@click="continueWithGoogle"
 								>
 									<div class="flex items-center">
 										<GoogleIcon class="w-4" />
@@ -163,6 +163,12 @@
 									variant="outline"
 									required
 								/>
+								<p
+									v-if="emailHasCapitalLetters"
+									class="mt-2 text-sm text-yellow-700"
+								>
+									The email you entered has capital letters
+								</p>
 								<!-- OAuth Authentication -->
 								<template v-if="isOauthLogin && !usePassword">
 									<Button class="mt-4" variant="solid" type="submit">
@@ -234,11 +240,9 @@
 												@click="$resources.sendOTP.submit()"
 											>
 												Resend verification code
-												{{
-													otpResendCountdown > 0
+												{{ otpResendCountdown > 0
 														? `in ${otpResendCountdown} seconds`
-														: ''
-												}}
+														: '' }}
 											</Button>
 										</div>
 									</template>
@@ -279,6 +283,26 @@
 									v-model="email"
 									required
 								/>
+								<div class="mt-4 flex items-center text-p-base">
+									<input
+										id="agreed-to-terms"
+										type="checkbox"
+										class="h-3.5 w-3.5 rounded-sm border-outline-gray-4 bg-surface-white text-ink-gray-9 transition hover:border-outline-gray-5 hover:shadow-sm focus:border-outline-gray-8 focus:ring-0 focus:ring-offset-0 focus-visible:ring-2 focus-visible:ring-outline-gray-3 active:border-outline-gray-6 active:bg-surface-gray-2"
+										v-model="agreedToTerms"
+										required
+									/>
+									<label for="agreed-to-terms" class="ml-2 text-ink-gray-6">
+										I agree to the
+										<a
+											class="text-ink-gray-9 underline hover:text-ink-gray-7"
+											href="https://frappecloud.com/policies"
+											target="_blank"
+											rel="noopener noreferrer"
+										>
+											Terms & Policies
+										</a>
+									</label>
+								</div>
 								<Button
 									class="mt-4"
 									:loading="$resources.signup.loading"
@@ -295,35 +319,20 @@
 							class="mt-4 flex flex-col"
 							v-if="!hasForgotPassword && !isOauthLogin && !is2FA"
 						>
-							<div v-if="$route.name === 'Signup'">
-								<span class="text-base font-normal text-gray-600">
-									{{ 'By signing up, you agree to our ' }}
-								</span>
-								<a
-									class="text-base font-normal text-gray-900 underline hover:text-gray-700"
-									href="https://frappecloud.com/policies"
-								>
-									Terms & Policies
-								</a>
-							</div>
 							<div v-if="!(otpRequested || resetPasswordEmailSent)">
-								<span class="text-base font-normal text-gray-600">
-									{{
-										$route.name == 'Login'
+								<span class="text-p-base text-ink-gray-6">
+									{{ $route.name == 'Login'
 											? 'New member? '
-											: 'Already have an account? '
-									}}
+											: 'Already have an account? ' }}
 								</span>
 								<router-link
-									class="text-base font-normal text-gray-900 underline hover:text-gray-700"
+									class="text-p-base text-ink-gray-9 underline hover:text-ink-gray-7"
 									:to="{
 										name: $route.name == 'Login' ? 'Signup' : 'Login',
 										query: { ...$route.query, forgot: undefined },
 									}"
 								>
-									{{
-										$route.name == 'Login' ? 'Create a new account.' : 'Log in.'
-									}}
+									{{ $route.name == 'Login' ? 'Create a new account.' : 'Log in.' }}
 								</router-link>
 							</div>
 						</div>
@@ -370,81 +379,113 @@
 								:disabled="otpResendCountdown > 0"
 							>
 								Resend verification code
-								{{
-									otpResendCountdown > 0
+								{{ otpResendCountdown > 0
 										? `in ${otpResendCountdown} seconds`
-										: ''
-								}}
+										: '' }}
 							</Button>
 						</form>
 						<div class="mt-4 space-y-2">
 							<div v-if="$route.name === 'Signup'">
-								<span class="text-base font-normal text-gray-600">
+								<span class="text-base font-normal text-ink-gray-6">
 									{{ 'By signing up, you agree to our ' }}
 								</span>
 								<a
-									class="text-base font-normal text-gray-900 underline hover:text-gray-700"
+									class="text-base font-normal text-ink-gray-9 underline hover:text-ink-gray-7"
 									href="https://frappecloud.com/policies"
 								>
 									Terms & Policies
 								</a>
 							</div>
 							<div>
-								<span class="text-base font-normal text-gray-600">
-									{{
-										$route.name == 'Login'
+								<span class="text-base font-normal text-ink-gray-6">
+									{{ $route.name == 'Login'
 											? 'New member? '
-											: 'Already have an account? '
-									}}
+											: 'Already have an account? ' }}
 								</span>
 								<router-link
-									class="text-base font-normal text-gray-900 underline hover:text-gray-700"
+									class="text-base font-normal text-ink-gray-9 underline hover:text-ink-gray-7"
 									:to="{
 										name: $route.name == 'Login' ? 'Signup' : 'Login',
 										query: { ...$route.query, forgot: undefined },
 									}"
 								>
-									{{
-										$route.name == 'Login' ? 'Create a new account.' : 'Log in.'
-									}}
+									{{ $route.name == 'Login' ? 'Create a new account.' : 'Log in.' }}
 								</router-link>
 							</div>
 						</div>
 					</div>
 					<div
-						class="text-p-base text-gray-700"
+						class="text-p-base text-ink-gray-7"
 						v-else-if="resetPasswordEmailSent"
 					>
 						<p>
 							You will receive an email with instructions to reset your password
-							if an account with the provided email (<span
-								class="font-medium"
+							if an account with the provided email (<span class="font-medium"
 								>{{ email }}</span
 							>) exists.
 						</p>
 					</div>
 				</template>
-				<template v-slot:logo v-if="saasProduct">
-					<div class="flex space-x-2">
-						<img
-							class="inline-block h-[38px] w-[38px] rounded-sm"
-							:src="saasProduct?.logo"
-						/>
-					</div>
-				</template>
 			</LoginBox>
 		</div>
+
+		<Dialog
+			v-model="showReactivateAccountDialog"
+			:options="{
+				title: deletionDate ? 'Restore Account' : 'Reactivate Account',
+				icon: deletionDate
+					? { name: 'alert-triangle', appearance: 'danger' }
+					: undefined,
+				size: 'sm',
+			}"
+			@close="cancelReactivation"
+		>
+			<template v-slot:body-content>
+				<div v-if="deletionDate" class="space-y-2 text-p-base text-ink-gray-7">
+					<p>
+						This account will be deleted on
+						<strong class="text-ink-gray-9">{{ deletionDate }}</strong>. After
+						that date, the account and all its data are permanently lost.
+					</p>
+					<p>Restore the account to cancel the deletion and resume billing.</p>
+				</div>
+				<p v-else class="text-p-base text-ink-gray-7">
+					This account is disabled. Reactivating restores your account and
+					resumes billing.
+				</p>
+				<ErrorMessage
+					class="mt-2"
+					:message="$resources.reactivateAccount.error"
+				/>
+			</template>
+
+			<template v-slot:actions>
+				<div class="flex justify-end gap-2">
+					<Button @click="cancelReactivation">Cancel</Button>
+					<Button
+						variant="solid"
+						:loading="$resources.reactivateAccount.loading"
+						@click="$resources.reactivateAccount.submit()"
+					>
+						{{ deletionDate ? 'Restore account' : 'Reactivate' }}
+					</Button>
+				</div>
+			</template>
+		</Dialog>
 	</div>
 </template>
 
 <script>
-import LoginBox from '../components/auth/LoginBox.vue';
-import GoogleIconSolid from '@/components/icons/GoogleIconSolid.vue';
-import GoogleIcon from '@/components/icons/GoogleIcon.vue';
-import { toast } from 'vue-sonner';
-import { getToastErrorMessage } from '../utils/toast';
-import { h } from 'vue';
-import CustomToast from '../components/CustomToast.vue';
+import { call } from 'frappe-ui'
+import { h } from 'vue'
+import { toast } from 'vue-sonner'
+import GoogleIcon from '@/components/icons/GoogleIcon.vue'
+import GoogleIconSolid from '@/components/icons/GoogleIconSolid.vue'
+import { getAnonymousId } from '@/telemetry/pulse.js'
+import LoginBox from '../components/auth/LoginBox.vue'
+import CustomToast from '../components/CustomToast.vue'
+import { dayjsLocal } from '../utils/dayjs'
+import { getToastErrorMessage } from '../utils/toast'
 
 export default {
 	name: 'Signup',
@@ -465,24 +506,26 @@ export default {
 			password: null,
 			otpResendCountdown: 0,
 			resetPasswordEmailSent: false,
+			agreedToTerms: false,
 			on2FARecovery: false,
-		};
+			showReactivateAccountDialog: Boolean(window.account_disabled),
+			deletionDate: window.account_deletion_date
+				? dayjsLocal(window.account_deletion_date).format('D MMMM YYYY')
+				: null,
+		}
 	},
 	mounted() {
-		this.email = localStorage.getItem('login_email');
-		if (window.posthog?.__loaded) {
-			window.posthog.identify(this.email || window.posthog.get_distinct_id(), {
-				app: 'frappe_cloud',
-				action: 'login_signup',
-			});
-
-			window.posthog.startSessionRecording();
+		this.email = localStorage.getItem('login_email')
+		if (this.$route.name === 'Signup' && this.$route.query.product) {
+			this.$pulse?.capture('signup_viewed', {
+				product: this.$route.query.product,
+			})
 		}
 		setInterval(() => {
 			if (this.otpResendCountdown > 0) {
-				this.otpResendCountdown -= 1;
+				this.otpResendCountdown -= 1
 			}
-		}, 1000);
+		}, 1000)
 
 		if (this.$route.query?.reason) {
 			switch (this.$route.query.reason) {
@@ -491,8 +534,8 @@ export default {
 						h(CustomToast, {
 							html: `
 							You are not part of an active team<br/>
-							<span class="text-sm text-gray-800">
-								If the issue persists, please contact 
+							<span class="text-sm text-ink-gray-8">
+								If the issue persists, please contact
 								<a href="https://support.frappe.io" class="font-medium underline" target="_blank" rel="noopener noreferrer">
 									support.
 								</a>
@@ -500,18 +543,16 @@ export default {
 						`,
 						}),
 						{ duration: 5000 },
-					);
-					break;
+					)
+					break
 				default:
-					toast.error(
-						'An unknown error occurred. Please try logging in again.',
-					);
+					toast.error('An unknown error occurred. Please try logging in again.')
 			}
 		}
 	},
 	watch: {
 		email() {
-			this.resetSignupState();
+			this.resetSignupState()
 		},
 	},
 	resources: {
@@ -522,40 +563,37 @@ export default {
 					email: this.email,
 					referrer: this.getReferrerIfAny(),
 					product: this.$route.query.product,
+					aid: getAnonymousId(),
+					url_args: JSON.stringify(this.$route.query),
+					agreed_to_terms: this.agreedToTerms,
 				},
 				onSuccess(account_request) {
-					this.account_request = account_request;
-					this.otpRequested = true;
-					this.otpResendCountdown = 30;
-					toast.success('Verification code sent to your email');
+					this.account_request = account_request
+					this.otpRequested = true
+					this.otpResendCountdown = 30
+					toast.success('Verification code sent to your email')
 				},
 				onError: (error) => {
 					if (error?.exc_type !== 'ValidationError') {
-						return;
+						return
 					}
-					let errorMessage = '';
+					let errorMessage = ''
 					if ((error?.messages ?? []).length) {
-						errorMessage = error?.messages?.[0];
+						errorMessage = error?.messages?.[0]
 					}
 					// check if error message has `is already registered` substring
 					if (errorMessage.includes('is already registered')) {
-						localStorage.setItem('login_email', this.email);
+						localStorage.setItem('login_email', this.email)
 
-						if (this.$route.query?.product) {
-							this.$router.push({
-								name: 'Login',
-								query: {
-									redirect: `/dashboard/create-site/${this.$route.query.product}/setup`,
-								},
-							});
-						} else {
-							this.$router.push({
-								name: 'Login',
-							});
-						}
+						this.$router.push({
+							name: 'Login',
+							query: {
+								product: this.$route.query?.product,
+							},
+						})
 					}
 				},
-			};
+			}
 		},
 		verifyOTP() {
 			return {
@@ -565,9 +603,9 @@ export default {
 					otp: this.otp,
 				},
 				onSuccess(key) {
-					window.open(`/dashboard/setup-account/${key}`, '_self');
+					window.open(`/dashboard/setup-account/${key}`, '_self')
 				},
-			};
+			}
 		},
 		resendOTP() {
 			return {
@@ -576,16 +614,16 @@ export default {
 					account_request: this.account_request,
 				},
 				onSuccess() {
-					this.otp = '';
-					this.otpResendCountdown = 30;
-					toast.success('Verification code sent to your email');
+					this.otp = ''
+					this.otpResendCountdown = 30
+					toast.success('Verification code sent to your email')
 				},
 				onError(err) {
 					toast.error(
 						getToastErrorMessage(err, 'Failed to resend verification code'),
-					);
+					)
 				},
-			};
+			}
 		},
 		sendOTP() {
 			return {
@@ -594,16 +632,18 @@ export default {
 					email: this.email,
 				},
 				onSuccess() {
-					this.otpSent = true;
-					this.otpResendCountdown = 30;
-					toast.success('Verification code sent to your email');
+					this.otpSent = true
+					this.otpResendCountdown = 30
+					toast.success(
+						'If an account exists for this email, we sent it a verification code',
+					)
 				},
 				onError(err) {
 					toast.error(
 						getToastErrorMessage(err, 'Failed to send verification code'),
-					);
+					)
 				},
-			};
+			}
 		},
 		verifyOTPAndLogin() {
 			return {
@@ -613,18 +653,18 @@ export default {
 					otp: this.otp,
 				},
 				onSuccess(res) {
-					this.afterLogin(res);
+					this.afterLogin(res)
 				},
-			};
+			}
 		},
 		oauthLogin() {
 			return {
 				url: 'press.api.oauth.oauth_authorize_url',
 				onSuccess(url) {
-					localStorage.setItem('login_email', this.email);
-					window.location.href = url;
+					localStorage.setItem('login_email', this.email)
+					window.location.href = url
 				},
-			};
+			}
 		},
 		googleLogin() {
 			return {
@@ -632,20 +672,22 @@ export default {
 				makeParams() {
 					return {
 						product: this.$route.query.product,
-					};
+						aid: getAnonymousId(),
+						url_args: JSON.stringify(this.$route.query),
+					}
 				},
 				onSuccess(url) {
-					window.location.href = url;
+					window.location.href = url
 				},
-			};
+			}
 		},
 		resetPassword() {
 			return {
 				url: 'press.api.account.send_reset_password_email',
 				onSuccess() {
-					this.resetPasswordEmailSent = true;
+					this.resetPasswordEmailSent = true
 				},
-			};
+			}
 		},
 		signupSettings() {
 			return {
@@ -654,12 +696,21 @@ export default {
 					product: this.$route.query.product,
 				},
 				auto: true,
-			};
+			}
 		},
 		is2FAEnabled() {
 			return {
 				url: 'press.api.account.is_2fa_enabled',
-			};
+			}
+		},
+		reactivateAccount() {
+			return {
+				url: 'press.api.account.reactivate_account',
+				onSuccess(team) {
+					localStorage.setItem('current_team', team)
+					window.location.href = '/dashboard'
+				},
+			}
 		},
 		verify2FA() {
 			return {
@@ -667,18 +718,18 @@ export default {
 				onSuccess: async () => {
 					if (this.isLogin) {
 						if (!this.usePassword) {
-							await this.$resources.verifyOTPAndLogin.submit();
+							await this.$resources.verifyOTPAndLogin.submit()
 						} else {
-							await this.login();
+							await this.login()
 						}
 					} else if (this.hasForgotPassword) {
 						await this.$resources.resetPassword.submit({
 							email: this.email,
 							totp_code: this.twoFactorCode,
-						});
+						})
 					}
 				},
-			};
+			}
 		},
 		recover2FA() {
 			return {
@@ -686,26 +737,26 @@ export default {
 				onSuccess: () => {
 					toast.success(
 						'2FA reset successfully. Please re-enable it as soon as possible!',
-					);
+					)
 					this.$router.push({
 						name: 'Login',
 						query: {
 							two_factor: undefined,
 						},
-					});
+					})
 				},
 				onError: (err) => {
-					toast.error(getToastErrorMessage(err, 'Failed to recover 2FA'));
+					toast.error(getToastErrorMessage(err, 'Failed to recover 2FA'))
 				},
-			};
+			}
 		},
 	},
 	methods: {
 		resetSignupState() {
 			if (!this.isLogin && !this.hasForgotPassword && this.otpRequested) {
-				this.otpRequested = false;
-				this.account_request = '';
-				this.otp = '';
+				this.otpRequested = false
+				this.account_request = ''
+				this.otp = ''
 			}
 		},
 		async submitForm() {
@@ -713,18 +764,21 @@ export default {
 				if (this.isOauthLogin) {
 					this.$resources.oauthLogin.submit({
 						provider: this.socialLoginKey,
-					});
+					})
 				} else if (!this.usePassword) {
 					// OTP login is handled by separate buttons
-					return;
+					return
 				} else if (this.email && this.password) {
-					await this.checkTwoFactorAndLogin();
+					await this.checkTwoFactorAndLogin()
 				}
 			} else if (this.hasForgotPassword) {
-				await this.checkTwoFactorAndResetPassword();
+				await this.checkTwoFactorAndResetPassword()
 			} else {
-				this.$resources.signup.submit();
+				this.$resources.signup.submit()
 			}
+		},
+		continueWithGoogle() {
+			this.$resources.googleLogin.submit()
 		},
 
 		async checkTwoFactorAndLogin() {
@@ -739,13 +793,13 @@ export default {
 									...this.$route.query,
 									two_factor: 1,
 								},
-							});
+							})
 						} else {
-							await this.login();
+							await this.login()
 						}
 					},
 				},
-			);
+			)
 		},
 
 		async checkTwoFactorAndResetPassword() {
@@ -760,15 +814,15 @@ export default {
 									two_factor: 1,
 									forgot: 1,
 								},
-							});
+							})
 						} else {
 							await this.$resources.resetPassword.submit({
 								email: this.email,
-							});
+							})
 						}
 					},
 				},
-			);
+			)
 		},
 
 		verifyOTPAndLogin() {
@@ -783,18 +837,18 @@ export default {
 									...this.$route.query,
 									two_factor: 1,
 								},
-							});
+							})
 						} else {
-							await this.$resources.verifyOTPAndLogin.submit();
+							await this.$resources.verifyOTPAndLogin.submit()
 						}
 					},
 				},
-			);
+			)
 		},
 		getReferrerIfAny() {
-			const params = location.search;
-			const searchParams = new URLSearchParams(params);
-			return searchParams.get('referrer');
+			const params = location.search
+			const searchParams = new URLSearchParams(params)
+			return searchParams.get('referrer')
 		},
 		async login() {
 			await this.$session.login.submit(
@@ -804,7 +858,7 @@ export default {
 				},
 				{
 					onSuccess: (res) => {
-						this.afterLogin(res);
+						this.afterLogin(res)
 					},
 					onError: (err) => {
 						if (this.$route.name === 'Login' && this.$route.query.two_factor) {
@@ -813,69 +867,84 @@ export default {
 								query: {
 									two_factor: undefined,
 								},
-							});
-							this.twoFactorCode = '';
+							})
+							this.twoFactorCode = ''
 						}
 					},
 				},
-			);
+			)
 		},
-		afterLogin(res) {
-			let loginRoute = `/dashboard${res.dashboard_route || '/'}`;
-			// If `redirect` is present in query, redirect to that.
+		cancelReactivation() {
+			this.showReactivateAccountDialog = false
+			this.$session.logoutWithoutReload.submit()
+		},
+		async afterLogin() {
+			localStorage.setItem('login_email', this.email)
+
 			// Restrict redirect to relative paths.
-			const redirect = this.$route.query.redirect;
+			const redirect = this.$route.query.redirect
 			if (redirect && redirect.startsWith('/') && !redirect.startsWith('//')) {
-				loginRoute = redirect;
+				window.location.href = redirect
+				return
 			}
-			localStorage.setItem('login_email', this.email);
-			window.location.href = loginRoute;
+
+			try {
+				const route = await call('press.api.account.get_route_on_login')
+				const product = this.$route.query.product
+				if (route === '/quickstart' && product) {
+					window.location.href = `/dashboard/quickstart?product=${product}`
+				} else {
+					window.location.href = `/dashboard${route || '/'}`
+				}
+			} catch (e) {
+				window.location.href = '/dashboard/'
+			}
 		},
 	},
 	computed: {
 		error() {
 			if (this.$resources.signup.error) {
-				return this.$resources.signup.error;
+				return this.$resources.signup.error
 			}
 
 			if (this.$resources.resetPassword.error) {
-				return this.$resources.resetPassword.error;
+				return this.$resources.resetPassword.error
 			}
 		},
-		saasProduct() {
-			return this.$resources.signupSettings.data?.product_trial;
-		},
 		isLogin() {
-			return this.$route.name == 'Login' && !this.$route.query.forgot;
+			return this.$route.name == 'Login' && !this.$route.query.forgot
 		},
 		hasForgotPassword() {
-			return this.$route.name == 'Login' && this.$route.query.forgot;
+			return this.$route.name == 'Login' && this.$route.query.forgot
 		},
 		is2FA() {
-			return this.$route.name == 'Login' && this.$route.query.two_factor;
+			return this.$route.name == 'Login' && this.$route.query.two_factor
 		},
 		is2FARecovery() {
 			return (
 				this.$route.name == 'Login' &&
 				this.$route.query.two_factor &&
 				this.on2FARecovery
-			);
+			)
 		},
 		emailDomain() {
-			return this.email?.includes('@') ? this.email?.split('@').pop() : '';
+			return this.email?.includes('@') ? this.email?.split('@').pop() : ''
+		},
+		emailHasCapitalLetters() {
+			return /[A-Z]/.test(this.email || '')
 		},
 		isOauthLogin() {
 			return (
 				this.oauthEmailDomains.has(this.emailDomain) &&
 				this.emailDomain.length > 0
-			);
+			)
 		},
 		usePassword() {
-			return Boolean(this.$route.query.use_password);
+			return Boolean(this.$route.query.use_password)
 		},
 		oauthProviders() {
-			const domains = this.$resources.signupSettings.data?.oauth_domains;
-			let providers = {};
+			const domains = this.$resources.signupSettings.data?.oauth_domains
+			let providers = {}
 
 			if (domains) {
 				domains.map(
@@ -884,48 +953,39 @@ export default {
 							social_login_key: d.social_login_key,
 							provider_name: d.provider_name,
 						}),
-				);
+				)
 			}
 
-			return providers;
+			return providers
 		},
 		oauthEmailDomains() {
-			return new Set(Object.keys(this.oauthProviders));
+			return new Set(Object.keys(this.oauthProviders))
 		},
 		socialLoginKey() {
-			return this.oauthProviders[this.emailDomain].social_login_key;
+			return this.oauthProviders[this.emailDomain].social_login_key
 		},
 		oauthProviderName() {
-			return this.oauthProviders[this.emailDomain].provider_name;
+			return this.oauthProviders[this.emailDomain].provider_name
 		},
 		title() {
 			if (this.hasForgotPassword) {
-				return 'Reset password';
+				return 'Reset password'
 			} else if (this.otpRequested) {
-				return 'Verify your email address';
+				return 'Verify your email address'
 			} else if (this.isLogin) {
-				if (this.saasProduct) {
-					return `Log in to your account to start using ${this.saasProduct.title}`;
-				}
-				return 'Log in to your account';
-			} else {
-				if (this.saasProduct) {
-					return `Sign up to create your ${this.saasProduct.title} site`;
-				}
-
-				return 'Create your Frappe Cloud account';
+				return 'Log in to your Frappe Cloud account'
 			}
+			return 'Signup to your Frappe Cloud account'
 		},
 		subtitle() {
 			if (this.hasForgotPassword) {
-				return 'Enter your email address to reset your password';
-			} else {
-				if (this.saasProduct) {
-					return `Get started and explore the easiest way to use ${this.saasProduct.title}`;
-				}
-				return 'Get started and explore the easiest way to use all Frappe apps';
+				return 'Enter your email address to reset your password'
+			} else if (this.isLogin) {
+				return 'Get started and explore the easiest way to use all Frappe apps'
 			}
+
+			return 'Hosting platform for Frappe apps'
 		},
 	},
-};
+}
 </script>

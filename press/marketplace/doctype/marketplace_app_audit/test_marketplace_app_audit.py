@@ -3,7 +3,9 @@
 
 import json
 import os
+import subprocess
 import tempfile
+import time
 from typing import ClassVar
 from unittest.mock import MagicMock, Mock, patch
 
@@ -22,7 +24,9 @@ from press.marketplace.doctype.marketplace_app_audit.checks.semgrep_rules import
 	_build_category_results,
 	_highest_audit_severity,
 	_parse_semgrep_errors,
+	_run_scan,
 	_serialize_finding,
+	run_semgrep_rules,
 )
 from press.marketplace.doctype.marketplace_app_audit.marketplace_app_audit import (
 	CheckResult,
@@ -91,6 +95,7 @@ class TestMarketplaceAppAudit(UnitTestCase):
 				"doctype": "Marketplace App Audit",
 				"marketplace_app": self.marketplace_app.name,
 				"app_release": app_release,
+				"app_source": self.source.name,
 				"audit_type": "Manual Run",
 				"status": status,
 				"audit_result": result,
@@ -104,6 +109,7 @@ class TestMarketplaceAppAudit(UnitTestCase):
 		return frappe.get_last_doc("App Release Approval Request", {"app_release": app_release})
 
 	def test_marketplace_release_creates_audit(self):
+		self.marketplace_app.db_set("status", "Published")
 		audits_before = frappe.db.count("Marketplace App Audit")
 		release = self.create_release(self.source, hash_value="marketplace-release-with-audit")
 		self.assertEqual(frappe.db.count("Marketplace App Audit"), audits_before + 1)
@@ -111,6 +117,8 @@ class TestMarketplaceAppAudit(UnitTestCase):
 		audit = frappe.get_last_doc("Marketplace App Audit", {"app_release": release.name})
 		self.assertEqual(audit.marketplace_app, self.marketplace_app.name)
 		self.assertEqual(audit.team, self.team.name)
+		self.assertEqual(audit.app_source, self.source.name)
+		self.assertIsNone(audit.approval_request)
 		self.assertEqual(audit.status, "Queued")
 		self.assertEqual(audit.audit_type, "Release Change")
 
@@ -128,6 +136,24 @@ class TestMarketplaceAppAudit(UnitTestCase):
 		self.assertEqual(audit.audit_type, "Manual Run")
 		self.assertEqual(audit.status, "Queued")
 		MarketplaceAppAudit.trigger_audit.assert_called()
+
+	def test_submission_gate_approval_request_creates_audit(self):
+		release = self.create_release(self.source)
+		audits_before = frappe.db.count("Marketplace App Audit")
+
+		request = self.create_approval_request(release.name)
+
+		self.assertEqual(frappe.db.count("Marketplace App Audit"), audits_before + 1)
+		audit = frappe.get_last_doc(
+			"Marketplace App Audit",
+			{"app_release": release.name, "approval_request": request.name},
+		)
+		self.assertEqual(audit.marketplace_app, self.marketplace_app.name)
+		self.assertEqual(audit.app_release, release.name)
+		self.assertEqual(audit.app_source, self.source.name)
+		self.assertEqual(audit.approval_request, request.name)
+		self.assertEqual(audit.audit_type, "Submission Gate")
+		self.assertEqual(audit.status, "Queued")
 
 	def test_run_audit_success_populates_checks_and_summary(self):
 		release = self.create_release(self.source)
@@ -182,6 +208,31 @@ class TestMarketplaceAppAudit(UnitTestCase):
 		audit.reload()
 		self.assertEqual(audit.audit_result, "Fail")
 
+	def test_overall_result_ignores_internal_only_checks(self):
+		release = self.create_release(self.source)
+		audit = self.create_audit_doc(release.name, status="Queued")
+		results = [
+			CheckResult(
+				check_id="meta_categories_checks",
+				check_name="No Categories",
+				category="Metadata",
+				result="Warn",
+				severity="Minor",
+				is_internal_only=True,
+			),
+			CheckResult(
+				check_id="meta_screenshots_checks",
+				check_name="Screenshots Checks",
+				category="Metadata",
+				result="Pass",
+				severity="Major",
+			),
+		]
+		with patch.object(MarketplaceAppAudit, "execute_audit_checks", return_value=results):
+			audit.run_audit()
+		audit.reload()
+		self.assertEqual(audit.audit_result, "Pass")
+
 	def test_approval_blocked_when_audit_fails(self):
 		release = self.create_release(self.source)
 		self.create_audit_doc(
@@ -211,6 +262,9 @@ class TestMarketplaceAppAudit(UnitTestCase):
 		self.marketplace_app.status = "Published"
 		self.marketplace_app.save(ignore_permissions=True)
 		self.assertEqual(self.marketplace_app.status, "Published")
+
+
+SEMGREP_RULES_MODULE = "press.marketplace.doctype.marketplace_app_audit.checks.semgrep_rules"
 
 
 class TestSemgrepRulesParsing(UnitTestCase):
@@ -278,6 +332,13 @@ class TestSemgrepRulesParsing(UnitTestCase):
 		self.assertEqual(security.result, "Warn")
 		self.assertEqual(security.severity, "Minor")
 
+	def test_high_severity_produces_major_fail_result(self):
+		findings = [self._make_finding("major-rule", severity="HIGH")]
+		results = _build_category_results(findings)
+		security = next(r for r in results if r.category == "Security")
+		self.assertEqual(security.result, "Fail")
+		self.assertEqual(security.severity, "Major")
+
 	def test_warning_severity_with_blocking_metadata_produces_fail(self):
 		findings = [self._make_finding("blocking-minor", severity="WARNING", is_blocking=True)]
 		results = _build_category_results(findings)
@@ -303,10 +364,45 @@ class TestSemgrepRulesParsing(UnitTestCase):
 		self.assertEqual(len(results), 2)
 		self.assertTrue(all(r.result == "Error" for r in results))
 
+	@patch(f"{SEMGREP_RULES_MODULE}._semgrep_argv_prefix", return_value=["semgrep"])
+	@patch(f"{SEMGREP_RULES_MODULE}._run_scan")
+	def test_scan_command_limits_semgrep_to_one_job_and_capped_memory(self, run_scan, _prefix):
+		run_scan.return_value = subprocess.CompletedProcess([], 0, '{"results": [], "errors": []}', "")
+
+		run_semgrep_rules("/tmp/clone")
+
+		command = run_scan.call_args.args[0]
+		self.assertEqual(command[command.index("--jobs") + 1], "1")
+		self.assertEqual(command[command.index("--max-memory") + 1], "512")
+
+	@patch(f"{SEMGREP_RULES_MODULE}.SCAN_TIMEOUT_SECONDS", 1)
+	def test_scan_timeout_raises_and_kills_child_processes(self):
+		with tempfile.TemporaryDirectory() as clone_dir:
+			child_pid_file = os.path.join(clone_dir, "child.pid")
+			command = ["sh", "-c", f"sleep 30 & echo $! > {child_pid_file}; wait"]
+
+			with self.assertRaises(subprocess.TimeoutExpired):
+				_run_scan(command, clone_dir)
+
+			with open(child_pid_file) as file:
+				child_pid = int(file.read())
+			time.sleep(0.2)
+			with self.assertRaises(ProcessLookupError):
+				os.kill(child_pid, 0)
+
 	def test_severity_mapping_covers_all_levels(self):
-		self.assertEqual(SEMGREP_TO_AUDIT_SEVERITY["ERROR"], "Critical")
-		self.assertEqual(SEMGREP_TO_AUDIT_SEVERITY["WARNING"], "Minor")
-		self.assertEqual(SEMGREP_TO_AUDIT_SEVERITY["INFO"], "Info")
+		expected_mapping = {
+			"CRITICAL": "Critical",
+			"ERROR": "Critical",
+			"HIGH": "Major",
+			"WARNING": "Minor",
+			"MEDIUM": "Minor",
+			"LOW": "Info",
+			"INFO": "Info",
+		}
+		for semgrep_severity, audit_severity in expected_mapping.items():
+			with self.subTest(semgrep_severity=semgrep_severity):
+				self.assertEqual(SEMGREP_TO_AUDIT_SEVERITY[semgrep_severity], audit_severity)
 
 	def test_unknown_category_finding_is_ignored(self):
 		findings = [self._make_finding("unknown-rule", category="UnknownCategory")]
@@ -496,6 +592,7 @@ class TestAuditBlockingAndPublisherReport(UnitTestCase):
 				"doctype": "Marketplace App Audit",
 				"marketplace_app": self.marketplace_app.name,
 				"app_release": release_name,
+				"app_source": self.source.name,
 				"audit_type": "Manual Run",
 				"status": "Completed",
 				"audit_result": "Fail",
@@ -576,6 +673,7 @@ class TestAuditBlockingAndPublisherReport(UnitTestCase):
 				"doctype": "Marketplace App Audit",
 				"marketplace_app": self.marketplace_app.name,
 				"app_release": release.name,
+				"app_source": self.source.name,
 				"audit_type": "Manual Run",
 				"status": "Queued",
 				"audit_result": "Inconclusive",
@@ -610,6 +708,7 @@ class TestAuditBlockingAndPublisherReport(UnitTestCase):
 				"doctype": "Marketplace App Audit",
 				"marketplace_app": self.marketplace_app.name,
 				"app_release": release.name,
+				"app_source": self.source.name,
 				"audit_type": "Manual Run",
 				"status": "Queued",
 				"audit_result": "Inconclusive",

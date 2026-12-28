@@ -51,6 +51,12 @@ runcmd:
 - sed -i 's/^-A INPUT -j REJECT --reject-with icmp-host-prohibited$/#-A INPUT -j REJECT --reject-with icmp-host-prohibited/g' /etc/iptables/rules.v4
 {% endif %}
 
+# CVE-2026-31431: https://copy.fail/
+- |
+    echo "install algif_aead /bin/false" >> /etc/modprobe.d/disable-algif_aead.conf
+    rmmod algif_aead 2>/dev/null || true
+    rmmod algif_aead 2>/dev/null || true
+
 {% if server.provider == 'DigitalOcean' %}
 - |
     for i in {1..20}; do
@@ -82,6 +88,11 @@ runcmd:
     systemctl restart mysqld_exporter || true
     systemctl restart deadlock_logger || true
     systemctl restart statsd_exporter || true
+{% endif %}
+
+{% if server.doctype == 'Database Server' or is_unified_server %}
+# The image has the default monitor password; replace it with the cluster's
+- mariadb --host=localhost -e "ALTER USER IF EXISTS 'monitor'@'%' IDENTIFIED BY '{{ mariadb_monitor_password }}'"
 {% endif %}
 
 write_files:

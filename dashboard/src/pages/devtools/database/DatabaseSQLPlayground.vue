@@ -1,5 +1,5 @@
 <template>
-	<Header class="sticky top-0 z-10 bg-white">
+	<Header class="sticky top-0 z-10 bg-surface-white">
 		<div
 			class="flex w-full flex-col gap-2 md:flex-row md:items-center md:justify-between"
 		>
@@ -31,11 +31,13 @@
 				/>
 			</div>
 			<div class="flex flex-row gap-2">
+				<DevToolsAccessButton document-type="Site" :document-name="site" />
 				<LinkControl
 					class="cursor-pointer"
 					:options="{
 						doctype: 'Site',
 						filters: { status: ['!=', 'Archived'] },
+						devToolsLock: true,
 					}"
 					placeholder="Select a site"
 					v-model="site"
@@ -43,7 +45,7 @@
 				<Button
 					icon="refresh-ccw"
 					variant="subtle"
-					:loading="site && !isAutoCompletionReady"
+					:loading="site && !isAutoCompletionReady && !$resources.tableSchemas.error"
 					:disabled="!site"
 					@click="
 						() =>
@@ -62,7 +64,7 @@
 		<!-- body -->
 		<div
 			v-if="!site"
-			class="flex h-full min-h-[80vh] w-full items-center justify-center gap-2 text-gray-700"
+			class="flex h-full min-h-[80vh] w-full items-center justify-center gap-2 text-ink-gray-7"
 		>
 			Select a site to get started
 		</div>
@@ -150,7 +152,7 @@
 </template>
 <style scoped>
 .output-container {
-	@apply rounded border p-4 text-base text-gray-700;
+	@apply rounded border p-4 text-base text-ink-gray-7;
 }
 </style>
 <script>
@@ -163,6 +165,7 @@ import DatabaseSQLPlaygroundLog from '../../../components/devtools/database/Data
 import DatabaseTableSchemaDialog from '../../../components/devtools/database/DatabaseTableSchemaDialog.vue';
 import SQLResult from '../../../components/devtools/database/SQLResult.vue';
 import LinkControl from '../../../components/LinkControl.vue';
+import DevToolsAccessButton from '../../../components/devtools/DevToolsAccessButton.vue';
 import { getToastErrorMessage } from '../../../utils/toast';
 
 export default {
@@ -176,6 +179,7 @@ export default {
 		DatabaseSQLPlaygroundLog,
 		DatabaseTableSchemaDialog,
 		LinkControl,
+		DevToolsAccessButton,
 	},
 	data() {
 		return {
@@ -250,6 +254,9 @@ export default {
 					if (data?.message?.loading) {
 						setTimeout(this.fetchTableSchemas, 5000);
 					}
+				},
+				onError: (e) => {
+					toast.error(getToastErrorMessage(e, 'Failed to fetch table schemas'));
 				},
 			};
 		},
@@ -355,7 +362,7 @@ Are you sure you want to run the query?`,
 				message: `
 Are you sure you want to run the query?
 <br>
-<pre class="mt-2 max-h-52 overflow-y-auto whitespace-pre-wrap rounded bg-gray-50 px-2 py-1.5 text-sm text-gray-700">${this.selectedQuery}</pre>
+<pre class="mt-2 max-h-52 overflow-y-auto whitespace-pre-wrap rounded bg-surface-gray-1 px-2 py-1.5 text-sm text-ink-gray-7">${this.selectedQuery}</pre>
 				`,
 				primaryAction: {
 					label: 'Run Query',

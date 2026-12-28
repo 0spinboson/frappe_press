@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import json
+
 import frappe
 from frappe import _
 from google.auth.transport.requests import Request
@@ -10,20 +12,34 @@ from google.oauth2 import id_token
 from google_auth_oauthlib.flow import Flow
 from oauthlib.oauth2 import AccessDeniedError
 
+from press.press.doctype.account_request.account_request import filter_ad_click_url_args
 from press.utils import log_error
-from press.utils.telemetry import capture
+from press.www.login import same_origin_path
 
 
 @frappe.whitelist(allow_guest=True)
-def login(product: str | None = None):
+def login(product: str | None = None, aid: str | None = None, url_args: str | None = None):
 	flow = google_oauth_flow()
 	authorization_url, state = flow.authorization_url()
 	minutes = 5
 	payload = {"state": state}
 	if product:
 		payload["product"] = product
+	if aid:
+		# The Pulse anonymous id can't ride the round trip through Google, so park it
+		# on the flow's own state until the callback creates the account request.
+		payload["aid"] = aid
+	if url_args:
+		payload["url_args"] = url_args
 	frappe.cache().set_value(f"google_oauth_flow:{state}", payload, expires_in_sec=minutes * 60)
 	return authorization_url
+
+
+def redirect_after_login(payload: dict) -> str | None:
+	"""Return the dashboard login's same-origin `redirect`, kept in `url_args` through Google."""
+	url_args = json.loads(payload.get("url_args") or "null")
+	redirect = url_args.get("redirect") if isinstance(url_args, dict) else None
+	return same_origin_path(redirect) if isinstance(redirect, str) else None
 
 
 @frappe.whitelist(allow_guest=True)
@@ -70,7 +86,7 @@ def callback(code: str | None = None, state: str | None = None):  # noqa: C901
 
 	team_name, team_enabled = frappe.db.get_value("Team", {"user": email}, ["name", "enabled"]) or [0, 0]
 
-	if team_name and not team_enabled:
+	if team_name and not team_enabled and product_trial:
 		frappe.throw(_("Account {0} has been deactivated").format(email))
 		return None
 
@@ -92,7 +108,14 @@ def callback(code: str | None = None, state: str | None = None):  # noqa: C901
 		# login to existing account
 		frappe.local.login_manager.login_as(email)
 		frappe.local.response.type = "redirect"
-		frappe.local.response.location = "/dashboard"
+		if not team_enabled:
+			# route lookup fails for a disabled team, the dashboard asks them to reactivate
+			frappe.local.response.location = "/dashboard"
+		else:
+			team = frappe.get_doc("Team", team_name)
+			frappe.local.response.location = redirect_after_login(payload) or (
+				f"/dashboard{team.get_route_on_login()}"
+			)
 		return None
 
 	# create account request
@@ -101,16 +124,14 @@ def callback(code: str | None = None, state: str | None = None):  # noqa: C901
 		email=email,
 		first_name=id_info.get("given_name"),
 		last_name=id_info.get("family_name"),
-		role="Press Admin",
+		role="Press User",
 		oauth_signup=True,
+		pulse_anonymous_id=payload.get("aid"),
+		url_args=filter_ad_click_url_args(payload.get("url_args")),
 		product_trial=product_trial.name if product_trial else None,
 	)
 	account_request.insert(ignore_permissions=True)
 	frappe.db.commit()
-
-	if product_trial:
-		# dummy event so that the stat in funnel won't break
-		capture("otp_verified", "fc_product_trial", account_request.name)
 
 	if team_name and product_trial:
 		frappe.local.login_manager.login_as(email)
@@ -152,5 +173,7 @@ def get_google_credentials():
 
 	config = frappe.conf.get("google_credentials")
 	if not config:
-		frappe.throw("google_credentials not found in site_config.json")
+		frappe.throw(
+			"Google credentials are not configured. Please add 'google_credentials' to site_config.json before using this feature, or contact your administrator."
+		)
 	return config

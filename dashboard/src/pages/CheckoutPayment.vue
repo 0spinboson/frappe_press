@@ -4,12 +4,12 @@
 			v-if="!ready"
 			class="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-8 transform"
 		>
-			<Spinner class="h-5 w-5 text-gray-600" />
+			<Spinner class="h-5 w-5 text-ink-gray-6" />
 		</div>
 		<div :class="{ 'opacity-0': !ready }">
 			<div>
 				<label class="block">
-					<span class="block text-xs text-gray-600">
+					<span class="block text-xs text-ink-gray-6">
 						Credit or Debit Card
 					</span>
 					<div
@@ -78,7 +78,6 @@ export default {
 				url: 'press.api.developer.marketplace.get_publishable_key_and_setup_intent',
 				params: { secret_key: this.secretKey },
 			});
-			//window.posthog.capture('init_client_add_card', 'fc_signup');
 			let { publishable_key, setup_intent } = result;
 			this.setupIntent = setup_intent;
 			this.stripe = await loadStripe(publishable_key);
@@ -104,7 +103,7 @@ export default {
 				style: style,
 				classes: {
 					complete: '',
-					focus: 'bg-gray-100',
+					focus: 'bg-surface-gray-2',
 				},
 			});
 			this.card.mount(this.$refs['card-element']);

@@ -18,13 +18,17 @@ The `execute` method is the main method which is run by the scheduler on every d
 import frappe
 from frappe.utils import add_days, get_first_day, get_last_day, getdate
 
+from press.press.doctype.communication_info.communication_info import get_communication_info
+from press.press.doctype.payment_due_extension.payment_due_extension import teams_with_running_extension
 from press.utils import log_error
+
+SUSPENSION_DAYS = 14
 
 
 def execute():
 	today = getdate()
 	first_day_of_month = get_first_day(today)
-	fifteenth_day_of_month = add_days(first_day_of_month, 14)
+	fifteenth_day_of_month = add_days(first_day_of_month, SUSPENSION_DAYS)
 
 	if today >= first_day_of_month and today <= fifteenth_day_of_month:
 		return
@@ -50,9 +54,8 @@ def suspend_sites_and_send_email(team):
 		frappe.db.rollback()
 	# send email
 	if sites:
-		email = team.user
 		frappe.sendmail(
-			recipients=email,
+			recipients=get_communication_info("Email", "Billing", "Team", team.name),
 			subject="Your sites have been suspended on Frappe Cloud",
 			template="suspended_sites",
 			args={
@@ -90,7 +93,7 @@ def get_teams_with_unpaid_invoices():
 			(site.status).isin(["Active", "Inactive"])
 			& (team.enabled == 1)
 			& (team.free_account == 0)
-			& (team.extend_payment_due_suspension == 0)
+			& (team.name.notin(teams_with_running_extension()))
 			& (invoice.status == "Unpaid")
 			& (invoice.docstatus < 2)
 			& (invoice.type == "Subscription")

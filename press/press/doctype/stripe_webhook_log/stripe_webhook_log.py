@@ -7,9 +7,12 @@ from datetime import datetime
 
 import frappe
 from frappe.model.document import Document
+from frappe.query_builder import Interval
+from frappe.query_builder.functions import IfNull, Now
 
 import press.utils
 from press.api.billing import get_stripe
+from press.utils.telemetry import capture_pulse
 
 
 class InvalidStripeWebhookEvent(Exception):
@@ -34,6 +37,15 @@ class StripeWebhookLog(Document):
 		stripe_payment_method: DF.Link | None
 		team: DF.Link | None
 	# end: auto-generated types
+
+	@staticmethod
+	def clear_old_logs(days: int = 365):
+		"""The invoice list shows the failed payment of an unpaid invoice from its log, so those stay."""
+		logs = frappe.qb.DocType("Stripe Webhook Log")
+		invoices = frappe.qb.DocType("Invoice")
+		unpaid = frappe.qb.from_(invoices).select(invoices.name).where(invoices.status == "Unpaid")
+		expired = (logs.creation < Now() - Interval(days=days)) & IfNull(logs.invoice, "").notin(unpaid)
+		frappe.db.delete(logs, filters=expired)
 
 	def before_insert(self):
 		payload = frappe.parse_json(self.payload)
@@ -71,6 +83,19 @@ class StripeWebhookLog(Document):
 					"name",
 				)
 
+			failure_reason = (
+				payload.get("data", {}).get("object", {}).get("last_payment_error", {}).get("message")
+			)
+			intent_id = payload.get("data", {}).get("object", {}).get("id")
+			capture_pulse(
+				"stripe_payment_failed",
+				{
+					"team": self.team,
+					"intent_id": intent_id,
+					"failure_reason": failure_reason,
+				},
+			)
+
 		if (
 			self.event_type == "invoice.payment_failed"
 			and self.invoice
@@ -84,6 +109,17 @@ class StripeWebhookLog(Document):
 				self.invoice,
 				"next_payment_attempt_date",
 				frappe.utils.getdate(next_payment_attempt_date),
+			)
+
+		if self.event_type == "invoice.payment_failed":
+			intent_id = payload.get("data", {}).get("object", {}).get("payment_intent")
+			capture_pulse(
+				"stripe_invoice_failed",
+				{
+					"team": self.team,
+					"invoice": self.invoice,
+					"intent_id": intent_id,
+				},
 			)
 
 

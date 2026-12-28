@@ -1,26 +1,26 @@
 <template>
 	<div class="flex flex-col gap-4">
-		<div class="text-lg font-semibold text-gray-900">Payment details</div>
+		<div class="text-lg font-semibold text-ink-gray-9">Payment details</div>
 		<div class="flex flex-col">
 			<div
 				v-if="team.doc.payment_mode == 'Card'"
-				class="flex items-center justify-between text-base text-gray-900"
+				class="flex items-center justify-between text-base text-ink-gray-9"
 			>
 				<div class="flex flex-col gap-1.5">
 					<div class="font-medium">Active Card</div>
-					<div class="overflow-hidden text-ellipsis text-gray-700">
+					<div class="overflow-hidden text-ellipsis text-ink-gray-7">
 						<div
 							v-if="team.doc.payment_method"
 							class="inline-flex items-center gap-2"
 						>
 							<component :is="cardBrandIcon(team.doc.payment_method.brand)" />
-							<div class="text-gray-700">
+							<div class="text-ink-gray-7">
 								<span>{{ team.doc.payment_method.name_on_card }}</span>
 								<span> &middot; Card ending in •••• </span>
 								<span>{{ team.doc.payment_method.last_4 }}</span>
 							</div>
 						</div>
-						<span v-else class="text-gray-700">No card added</span>
+						<span v-else class="text-ink-gray-7">No card added</span>
 					</div>
 				</div>
 				<div class="shrink-0">
@@ -36,15 +36,15 @@
 			</div>
 			<div
 				v-if="team.doc.payment_mode == 'Card'"
-				class="my-3 h-px bg-gray-100"
+				class="my-3 h-px bg-surface-gray-2"
 			/>
-			<div class="flex items-center justify-between text-base text-gray-900">
+			<div class="flex items-center justify-between text-base text-ink-gray-9">
 				<div class="flex flex-col gap-1.5">
 					<div class="font-medium">Billing address</div>
-					<div v-if="billingDetailsSummary" class="leading-5 text-gray-700">
+					<div v-if="billingDetailsSummary" class="leading-5 text-ink-gray-7">
 						{{ billingDetailsSummary }}
 					</div>
-					<div v-else class="text-gray-700">No address</div>
+					<div v-else class="text-ink-gray-7">No address</div>
 				</div>
 				<div class="shrink-0">
 					<Button
@@ -62,18 +62,18 @@
 					</Button>
 				</div>
 			</div>
-			<div class="my-3 h-px bg-gray-100" />
-			<div class="flex items-center justify-between text-base text-gray-900">
+			<div class="my-3 h-px bg-surface-gray-2" />
+			<div class="flex items-center justify-between text-base text-ink-gray-9">
 				<div class="flex flex-col gap-1.5">
 					<div class="font-medium">Mode of payment</div>
 					<div
 						v-if="team.doc.payment_mode"
-						class="inline-flex items-center gap-2 text-gray-700"
+						class="inline-flex items-center gap-2 text-ink-gray-7"
 					>
 						<FeatherIcon class="h-4" name="info" />
 						{{ paymentMode.description }}
 					</div>
-					<span v-else class="text-gray-700">Not set</span>
+					<span v-else class="text-ink-gray-7">Not set</span>
 				</div>
 				<div class="shrink-0">
 					<Dropdown :options="paymentModeOptions">
@@ -92,11 +92,24 @@
 					</Dropdown>
 				</div>
 			</div>
-			<div class="my-3 h-px bg-gray-100" />
-			<div class="flex items-center justify-between text-base text-gray-900">
+			<div class="my-3 h-px bg-surface-gray-2" />
+			<div class="flex items-center justify-between text-base text-ink-gray-9">
 				<div class="flex flex-col gap-1.5">
-					<div class="font-medium">Credit balance</div>
-					<div class="text-gray-700">
+					<div class="flex items-center gap-1.5">
+						<div class="font-medium">Credit balance</div>
+						<Tooltip placement="top">
+							<button type="button" aria-label="About credit balance">
+								<FeatherIcon class="h-4 text-ink-gray-5" name="info" />
+							</button>
+							<template #content>
+								<span class="block max-w-xs leading-4">
+									You can add bulk credits in advance, and it will be
+									adjusted/deducted directly from your monthly invoice.
+								</span>
+							</template>
+						</Tooltip>
+					</div>
+					<div class="text-ink-gray-7">
 						{{ availableCredits || currency + ' 0.00' }}
 					</div>
 				</div>
@@ -121,18 +134,19 @@
 					</Button>
 				</div>
 			</div>
-			<div class="my-3 h-px bg-gray-100" />
-			<div class="flex items-center justify-between text-base text-gray-900">
+			<div class="my-3 h-px bg-surface-gray-2" />
+			<div class="flex items-center justify-between text-base text-ink-gray-9">
 				<div class="flex flex-col gap-1.5">
 					<div class="font-medium">Budget Alerts</div>
 					<div
 						v-if="team.doc.receive_budget_alerts"
-						class="leading-5 text-gray-700"
+						class="leading-5 text-ink-gray-7"
 					>
-						Alert threshold is set at {{ currency
-						}}{{ team.doc.monthly_alert_threshold }} per month
+						Alert threshold is set at
+						{{ currency + team.doc.monthly_alert_threshold }}
+						per month
 					</div>
-					<div v-else class="text-gray-700">
+					<div v-else class="text-ink-gray-7">
 						Receive an email alert if monthly total exceeds limit set
 					</div>
 				</div>
@@ -142,8 +156,7 @@
 							team.doc.receive_budget_alerts ? 'Edit' : 'Set Budget Alert'
 						"
 						@click="showBudgetAlertDialog = true"
-					>
-					</Button>
+					> </Button>
 				</div>
 			</div>
 		</div>
@@ -190,54 +203,61 @@
 	/>
 </template>
 <script setup>
-import DropdownItem from './DropdownItem.vue';
-import BillingDetailsDialog from './BillingDetailsDialog.vue';
-import BudgetAlertDialog from './BudgetAlertDialog.vue';
-import AddPrepaidCreditsDialog from './AddPrepaidCreditsDialog.vue';
-import AddCardDialog from './AddCardDialog.vue';
-import ChangeCardDialog from './ChangeCardDialog.vue';
-import { Dropdown, Button, FeatherIcon, createResource } from 'frappe-ui';
+import {
+	Button,
+	createResource,
+	Dropdown,
+	FeatherIcon,
+	Tooltip,
+} from 'frappe-ui'
+import { computed, defineAsyncComponent, h, inject, ref } from 'vue'
+import router from '../../router'
 import {
 	cardBrandIcon,
 	confirmDialog,
 	renderDialog,
-} from '../../utils/components';
-import { computed, ref, inject, h, defineAsyncComponent } from 'vue';
-import router from '../../router';
+} from '../../utils/components'
+import { openInvoicePaymentPage } from '../../utils/invoice'
+import AddCardDialog from './AddCardDialog.vue'
+import AddPrepaidCreditsDialog from './AddPrepaidCreditsDialog.vue'
+import BillingDetailsDialog from './BillingDetailsDialog.vue'
+import BudgetAlertDialog from './BudgetAlertDialog.vue'
+import ChangeCardDialog from './ChangeCardDialog.vue'
+import DropdownItem from './DropdownItem.vue'
 
-const team = inject('team');
+const team = inject('team')
 const {
 	availableCredits,
 	upcomingInvoice,
 	currentBillingAmount,
 	unpaidInvoices,
-} = inject('billing');
+} = inject('billing')
 
-const showBillingDetailsDialog = ref(false);
-const showBudgetAlertDialog = ref(false);
-const showAddPrepaidCreditsDialog = ref(false);
-const showAddCardDialog = ref(false);
-const showChangeCardDialog = ref(false);
+const showBillingDetailsDialog = ref(false)
+const showBudgetAlertDialog = ref(false)
+const showAddPrepaidCreditsDialog = ref(false)
+const showAddCardDialog = ref(false)
+const showChangeCardDialog = ref(false)
 
-const currency = computed(() => (team.doc.currency == 'INR' ? '₹' : '$'));
+const currency = computed(() => (team.doc.currency == 'INR' ? '₹' : '$'))
 
 const billingDetails = createResource({
 	url: 'press.api.account.get_billing_information',
 	cache: 'billingDetails',
 	auto: true,
-});
+})
 
 const changePaymentMode = createResource({
 	url: 'press.api.billing.change_payment_mode',
 	onSuccess: () => setTimeout(() => team.reload(), 1000),
-});
+})
 
 const billingDetailsSummary = computed(() => {
-	let _billingDetails = billingDetails.data;
-	if (!_billingDetails) return '';
+	let _billingDetails = billingDetails.data
+	if (!_billingDetails) return ''
 
 	const { billing_name, address_line1, city, state, country, pincode, gstin } =
-		_billingDetails || {};
+		_billingDetails || {}
 	return [
 		billing_name,
 		address_line1,
@@ -248,8 +268,8 @@ const billingDetailsSummary = computed(() => {
 		gstin == 'Not Applicable' ? '' : gstin,
 	]
 		.filter(Boolean)
-		.join(', ');
-});
+		.join(', ')
+})
 
 const paymentModeOptions = [
 	{
@@ -292,8 +312,8 @@ const paymentModeOptions = [
 							label: 'Change Payment Mode',
 							variant: 'solid',
 							onClick: ({ hide }) => {
-								updatePaymentMode('Paid By Partner');
-								hide();
+								updatePaymentMode('Paid By Partner')
+								hide()
 							},
 						},
 					}),
@@ -314,7 +334,7 @@ const paymentModeOptions = [
 	{
 		component: () =>
 			h('div', [
-				h('div', { class: 'border-t border-gray-200 my-1' }),
+				h('div', { class: 'border-t border-outline-gray-1 my-1' }),
 				h(DropdownItem, null, {
 					default: () =>
 						h('div', { class: 'flex gap-2' }, [
@@ -331,17 +351,17 @@ const paymentModeOptions = [
 				}),
 			]),
 	},
-];
+]
 
 const paymentMode = computed(() => {
-	return paymentModeOptions.find((o) => o.value === team.doc.payment_mode);
-});
+	return paymentModeOptions.find((o) => o.value === team.doc.payment_mode)
+})
 
 function payUnpaidInvoices() {
-	let _unpaidInvoices = unpaidInvoices.data;
+	let _unpaidInvoices = unpaidInvoices.data
 	if (_unpaidInvoices.length > 1) {
 		if (team.doc.payment_mode === 'Prepaid Credits') {
-			showAddPrepaidCreditsDialog.value = true;
+			showAddPrepaidCreditsDialog.value = true
 		} else {
 			confirmDialog({
 				title: 'Multiple unpaid invoices',
@@ -351,72 +371,70 @@ function payUnpaidInvoices() {
 					label: 'Go to invoices',
 					variant: 'solid',
 					onClick: ({ hide }) => {
-						router.push({ name: 'BillingInvoices' });
-						hide();
+						router.push({ name: 'BillingInvoices' })
+						hide()
 					},
 				},
-			});
+			})
 		}
 	} else {
-		let invoice = _unpaidInvoices[0];
+		let invoice = _unpaidInvoices[0]
 		if (invoice.stripe_invoice_url && team.doc.payment_mode === 'Card') {
-			window.open(
-				`/api/method/press.api.client.run_doc_method?dt=Invoice&dn=${invoice.name}&method=stripe_payment_url`,
-			);
+			openInvoicePaymentPage(invoice.name)
 		} else {
-			showAddPrepaidCreditsDialog.value = true;
+			showAddPrepaidCreditsDialog.value = true
 		}
 	}
 }
 
-const showMessage = ref(false);
+const showMessage = ref(false)
 function updatePaymentMode(mode) {
-	showMessage.value = false;
+	showMessage.value = false
 	if (!billingDetailsSummary.value) {
-		showMessage.value = true;
-		showBillingDetailsDialog.value = true;
-		return;
+		showMessage.value = true
+		showBillingDetailsDialog.value = true
+		return
 	}
 	if (mode === 'Prepaid Credits' && team.doc.balance === 0) {
-		showMessage.value = true;
-		showAddPrepaidCreditsDialog.value = true;
-		return;
+		showMessage.value = true
+		showAddPrepaidCreditsDialog.value = true
+		return
 	} else if (mode === 'Card' && !team.doc.payment_method) {
-		showMessage.value = true;
-		showAddCardDialog.value = true;
+		showMessage.value = true
+		showAddCardDialog.value = true
 	} else if (
 		mode === 'Paid By Partner' &&
 		Boolean(unpaidInvoices.data.length > 0)
 	) {
-		payUnpaidInvoices();
-		return;
+		payUnpaidInvoices()
+		return
 	} else if (
 		mode === 'Paid By Partner' &&
 		Boolean(currentBillingAmount.value)
 	) {
 		const finalizeInvoicesDialog = defineAsyncComponent(
 			() => import('./FinalizeInvoicesDialog.vue'),
-		);
-		renderDialog(h(finalizeInvoicesDialog));
-		return;
+		)
+		renderDialog(h(finalizeInvoicesDialog))
+		return
 	}
 	if (mode === 'UPI Autopay') {
 		if (team.doc.default_razorpay_mandate) {
-			if (!changePaymentMode.loading) changePaymentMode.submit({ mode });
+			if (!changePaymentMode.loading) changePaymentMode.submit({ mode })
 		} else {
-			router.push({ name: 'BillingUPIAutopay' });
+			router.push({ name: 'BillingUPIAutopay' })
 		}
-		return;
+		return
 	}
-	if (!changePaymentMode.loading) changePaymentMode.submit({ mode });
+	if (!changePaymentMode.loading) changePaymentMode.submit({ mode })
 }
 
 function changeMethod() {
 	if (team.doc.payment_method) {
-		showChangeCardDialog.value = true;
+		showChangeCardDialog.value = true
 	} else {
-		showMessage.value = false;
-		showAddCardDialog.value = true;
+		showMessage.value = false
+		showAddCardDialog.value = true
 	}
 }
 </script>

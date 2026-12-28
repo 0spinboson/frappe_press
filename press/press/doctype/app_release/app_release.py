@@ -15,7 +15,7 @@ import semantic_version as sv
 import tomli
 from frappe.model.document import Document
 
-from press.api.github import get_access_token
+from press.api.github import GithubFetchError, get_access_token
 from press.press.doctype.app_source.app_source import AppSource
 from press.utils import log_error
 
@@ -316,7 +316,7 @@ class AppRelease(Document):
 		token = get_access_token(source.github_installation_id)
 		if token is None:
 			# Do not edit without updating deploy_notifications.py
-			raise Exception("App installation token could not be fetched", self.app)
+			raise GithubFetchError("App installation token could not be fetched", self.app)
 
 		return f"https://x-access-token:{token}@github.com/{source.repository_owner}/{source.repository}"
 
@@ -331,23 +331,18 @@ class AppRelease(Document):
 		self.save(ignore_permissions=True)
 
 	def create_release_differences(self):
-		releases = frappe.db.sql(
-			"""
-			SELECT
-				DISTINCT(app.release)
-			FROM
-				`tabBench` bench
-			LEFT JOIN
-				`tabBench App` app
-			ON
-				bench.name = app.parent
-			WHERE
-				bench.status != "Archived" AND
-				app.source = %s AND
-				app.release != %s
-		""",
-			(self.source, self.name),
-			as_dict=True,
+		Bench = frappe.qb.DocType("Bench")
+		BenchApp = frappe.qb.DocType("Bench App")
+		releases = (
+			frappe.qb.from_(Bench)
+			.left_join(BenchApp)
+			.on(Bench.name == BenchApp.parent)
+			.select(BenchApp.release)
+			.distinct()
+			.where(Bench.status != "Archived")
+			.where(BenchApp.source == self.source)
+			.where(BenchApp.release != self.name)
+			.run(as_dict=True)
 		)
 		for release in releases:
 			difference = frappe.get_doc(
@@ -394,8 +389,9 @@ class AppRelease(Document):
 		"""
 		Currently, we only audit marketplace app releases. Later we can extend this to custom apps as well.
 		"""
-		# determine whether the release's source is a marketplace app
-		if not frappe.db.exists("Marketplace App", {"app": self.app}):
+		# determine whether the release's source is a marketplace app and only if it's published.
+		# for new apps which are not published yet, the audit will be triggered by creating marketplace app approval request.
+		if not frappe.db.exists("Marketplace App", {"app": self.app, "status": "Published"}):
 			return
 
 		marketplace_app, bypass_automated_audit = frappe.db.get_value(
@@ -496,10 +492,17 @@ def has_permission(doc, ptype, user):
 		return True
 
 	team = get_current_team()
-	if doc.public or doc.team == team:
-		return True
+	release_team, public = get_team_and_public(doc)
+	return bool(public or release_team == team)
 
-	return False
+
+def get_team_and_public(doc) -> tuple[str | None, bool]:
+	# Frappe 16 checks the create permission before it fetches team and public from
+	# the source, so a new release takes them from the source and not from the client
+	if not (doc.is_new() and doc.source):
+		return doc.team, doc.public
+	team, public = frappe.db.get_value("App Source", doc.source, ["team", "public"]) or (None, False)
+	return team, public
 
 
 def get_prepared_clone_directory(

@@ -18,15 +18,19 @@ from press.api.bench import (
 	deploy_and_update,
 	deploy_information,
 	get,
+	get_branches_for_marketplace_app,
 	new,
+	search_releases,
 	update_config,
 	update_dependencies,
 )
 from press.press.doctype.agent_job.agent_job import AgentJob
 from press.press.doctype.app.test_app import create_test_app
 from press.press.doctype.app_release.test_app_release import create_test_app_release
+from press.press.doctype.app_source.test_app_source import create_test_app_source
 from press.press.doctype.bench.test_bench import create_test_bench
 from press.press.doctype.deploy_candidate.deploy_candidate import DeployCandidate
+from press.press.doctype.marketplace_app.test_marketplace_app import create_test_marketplace_app
 from press.press.doctype.press_settings.test_press_settings import (
 	create_test_press_settings,
 )
@@ -121,7 +125,9 @@ class TestAPIBench(FrappeTestCase):
 		"press.press.doctype.deploy_candidate.deploy_candidate.frappe.enqueue_doc",
 		new=foreground_enqueue_doc,
 	)
-	@patch.object(DeployCandidate, "schedule_build_and_deploy", new=MagicMock())
+	@patch.object(
+		DeployCandidate, "schedule_build_and_deploy", new=MagicMock(return_value={"name": "mock-deploy"})
+	)
 	@patch("press.press.doctype.deploy_candidate.deploy_candidate.frappe.db.commit", new=Mock())
 	def test_deploy_and_update_fn_creates_bench_update(self):
 		group = new(
@@ -186,6 +192,88 @@ class TestAPIBench(FrappeTestCase):
 				print("Waitng for container to respond", str(e))
 			time.sleep(0.5)
 
+	def test_marketplace_branch_list_leaves_out_a_branch_deleted_on_github(self):
+		app = create_test_app("insights", "Insights")
+		repository_url = "https://github.com/frappe/insights"
+		live_source = create_test_app_source(self.version, app, repository_url, "master", self.team.name)
+		deleted_source = create_test_app_source(
+			self.version, app, repository_url, "version-16", self.team.name
+		)
+		frappe.db.set_value(
+			"App Source",
+			deleted_source.name,
+			{
+				"last_github_poll_failed": 1,
+				"last_github_response": '{"message": "Branch not found"}',
+			},
+		)
+		marketplace_app = create_test_marketplace_app(
+			app.name,
+			self.team.name,
+			sources=[
+				{"version": self.version, "source": live_source.name},
+				{"version": self.version, "source": deleted_source.name},
+			],
+		)
+
+		branches = get_branches_for_marketplace_app(app.name, marketplace_app.name, live_source)
+
+		self.assertEqual(branches, [{"name": "master"}])
+
+	def test_search_releases_selects_fixed_columns_when_caller_passes_fields(self):
+		release = create_test_app_release(self.app_source)
+		frappe.db.set_value("App Release", release.name, "public", 1)
+		injected_field = "hash` FROM `tabUser` WHERE SLEEP(5)-- -"
+
+		releases = frappe.call(
+			search_releases,
+			app=self.app.name,
+			source=self.app_source.name,
+			query=release.hash[:7],
+			fields=["name", injected_field],
+		)
+
+		self.assertEqual(
+			releases,
+			[
+				{
+					"name": release.name,
+					"message": release.message,
+					"timestamp": release.timestamp,
+					"hash": release.hash,
+				}
+			],
+		)
+
+	def test_search_releases_casts_non_numeric_limit_to_zero(self):
+		release = create_test_app_release(self.app_source)
+		frappe.db.set_value("App Release", release.name, "public", 1)
+
+		releases = frappe.call(
+			search_releases,
+			app=self.app.name,
+			source=self.app_source.name,
+			query=release.hash[:7],
+			limit="ten",
+		)
+
+		self.assertEqual(releases, [])
+		self.assertTrue(frappe.db.last_query.endswith("LIMIT 0"))
+
+	def test_search_releases_accepts_numeric_string_limit(self):
+		release = create_test_app_release(self.app_source)
+		frappe.db.set_value("App Release", release.name, "public", 1)
+
+		releases = frappe.call(
+			search_releases,
+			app=self.app.name,
+			source=self.app_source.name,
+			query=release.hash[:7],
+			limit="1",
+		)
+
+		self.assertEqual([r.name for r in releases], [release.name])
+
 
 class TestAPIBenchConfig(FrappeTestCase):
 	def setUp(self):
@@ -225,6 +313,55 @@ class TestAPIBenchConfig(FrappeTestCase):
 			},
 		)
 		self.assertEqual(new_bench_config, {"http_timeout": 120})
+
+	def test_update_config_masks_password_values_in_its_response(self):
+		self.create_password_key("test_secret")
+
+		response = update_config(
+			self.rg.name, [{"key": "test_secret", "value": "s3cret", "type": "Password"}]
+		)
+
+		self.assertEqual({row["key"]: row["value"] for row in response}["test_secret"], "*******")
+
+	def test_masked_password_sent_back_to_the_api_keeps_its_value(self):
+		self.create_password_key("test_secret")
+		update_config(self.rg.name, [{"key": "test_secret", "value": "s3cret", "type": "Password"}])
+
+		update_config(self.rg.name, bench_config(self.rg.name))
+
+		self.assertEqual(self.saved_common_site_config()["test_secret"], "s3cret")
+
+	def test_masked_password_sent_back_from_the_dashboard_keeps_its_value(self):
+		self.create_password_key("test_secret")
+		self.rg.update_config({"test_secret": "s3cret"})  # pragma: allowlist secret
+
+		self.rg.update_config({"test_secret": "*******"})
+
+		self.assertEqual(self.saved_common_site_config()["test_secret"], "s3cret")
+
+	def create_password_key(self, key: str):
+		frappe.get_doc({"doctype": "Site Config Key", "key": key, "type": "Password"}).insert()
+
+	def saved_common_site_config(self) -> dict:
+		return frappe.parse_json(frappe.db.get_value("Release Group", self.rg.name, "common_site_config"))
+
+	def test_json_config_key_rejects_a_value_that_isnt_json(self):
+		self.assertRaisesRegex(
+			frappe.ValidationError,
+			"is not valid JSON",
+			update_config,
+			self.rg.name,
+			[{"key": "limits", "value": "{limit: val}", "type": "JSON"}],
+		)
+
+	def test_json_config_key_rejects_a_json_scalar(self):
+		self.assertRaisesRegex(
+			frappe.ValidationError,
+			"must be a JSON object or array",
+			update_config,
+			self.rg.name,
+			[{"key": "limits", "value": '"val"', "type": "JSON"}],
+		)
 
 	def test_bench_config_is_updated_in_subsequent_benches(self):
 		bench = create_test_bench(group=self.rg)
@@ -302,7 +439,7 @@ class TestAPIBenchConfig(FrappeTestCase):
 	def test_cannot_remove_dependencies(self):
 		self.assertRaisesRegex(
 			Exception,
-			"Need all required dependencies",
+			"Please provide a value for every dependency",
 			update_dependencies,
 			self.rg.name,
 			json.dumps(
@@ -318,7 +455,7 @@ class TestAPIBenchConfig(FrappeTestCase):
 	def test_cannot_add_additional_invalid_dependencies(self):
 		self.assertRaisesRegex(
 			Exception,
-			"Need all required dependencies",
+			"Please provide a value for every dependency",
 			update_dependencies,
 			self.rg.name,
 			json.dumps(

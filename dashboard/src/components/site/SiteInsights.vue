@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { onMounted } from 'vue';
-import { useRoute, useRouter } from 'vue-router';
-import { isMobile } from '@/utils/device';
+import { onMounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { isMobile } from '@/utils/device'
 
-defineOptions({ name: 'SiteInsights' });
+defineOptions({ name: 'SiteInsights' })
 
 const tabs = [
 	{
@@ -17,6 +17,7 @@ const tabs = [
 			'Site Performance Slow Queries',
 			'Site Performance Process List',
 			'Site Performance Request Logs',
+			'Site Performance Nginx Logs',
 			'Site Performance Deadlock Report',
 		],
 	},
@@ -30,16 +31,16 @@ const tabs = [
 		value: 'Site Jobs',
 		children: ['Site Job'],
 	},
-];
+]
 
-const route = useRoute();
-const router = useRouter();
+const route = useRoute()
+const router = useRouter()
 
 onMounted(() => {
 	if (route.name === 'Site Insights') {
-		router.push({ name: 'Site Analytics' });
+		router.push({ name: 'Site Analytics' })
 	}
-});
+})
 </script>
 
 <template>
@@ -50,16 +51,16 @@ onMounted(() => {
 		}"
 	>
 		<aside
-			class="p-2"
+			class="p-2 gap-1 flex md:flex-col"
 			:class="{
-				'ml-5 mt-5 w-60 divide-y rounded-sm border': isMobile(),
+				'w-full border-b': isMobile(),
 			}"
 		>
 			<template v-for="tab in tabs">
 				<router-link
 					:to="{ name: tab.value }"
-					class="py-2 pr-15 flex cursor-pointer text-base text-ink-gray-5 rounded hover:bg-surface-gray-1 px-3.5"
-					active-class="bg-surface-gray-1 text-ink-gray-9"
+					class="px-2 py-1.5 md:pr-15 flex cursor-pointer text-base text-ink-gray-5 md:rounded hover:bg-surface-gray-1"
+					active-class="bg-surface-gray-1 text-ink-gray-9 rounded"
 				>
 					{{ tab.label }}
 				</router-link>

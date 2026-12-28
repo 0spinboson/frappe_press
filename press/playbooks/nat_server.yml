@@ -6,6 +6,8 @@
   gather_facts: yes
   roles:
     - role: essentials
+    - role: block_kernel_modules
+    - role: block_tls
     - role: user
     - role: nginx
     - role: agent_monitoring_setup
@@ -14,3 +16,4 @@
     - role: node_exporter
     - role: clamav
     - role: auditd
+    - role: fail2ban

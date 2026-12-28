@@ -1,21 +1,46 @@
-import { computed } from 'vue';
-import { getTeam } from '@/data/team';
-import { session } from '@/data/session';
-import { integrations } from './integrations';
+import { Badge } from 'frappe-ui'
+import { computed, h } from 'vue'
+import { session } from '@/data/session'
+import { getTeam } from '@/data/team'
+import { setTheme } from '@/utils/useTheme'
+import { integrations } from './integrations'
 
 export const index = computed(() => {
-	const team = getTeam();
+	const team = getTeam()
 
 	const groups = {
 		Settings: {
 			items: [
 				{ name: 'Profile', route: '/settings/profile', icon: LucideUser },
-				{ name: 'Team', route: '/settings/team', icon: LucideUsers },
+
+				{
+					name: 'Team',
+					route: '/settings/team',
+					icon: LucideUsers,
+					condition:
+						team.doc?.user === session.user ||
+						session.isTeamAdmin ||
+						session.isSystemUser,
+				},
+
 				{ name: 'Developer', route: '/settings/developer', icon: LucideCode },
+
+				{
+					name: 'Close Account',
+					route: '/settings/profile?disable=1',
+					icon: LucideUserX,
+					keywords: ['cancel subscription', 'delete account', 'disable account'],
+					condition: team.doc?.user === session.user && team.doc?.enabled,
+				},
+
 				{
 					name: 'Roles',
 					route: '/settings/permissions/roles',
 					icon: LucideLock,
+					condition:
+						team.doc?.user === session.user ||
+						session.isTeamAdmin ||
+						session.isSystemUser,
 				},
 			],
 		},
@@ -130,7 +155,7 @@ export const index = computed(() => {
 		},
 
 		Partnership: {
-			condition: Boolean(team.doc?.erpnext_partner),
+			condition: Boolean(team.doc?.erpnext_partner) && session.hasPartnerAccess,
 			items: [
 				{ name: 'Overview', route: '/partners/overview', icon: LucideGlobe },
 				{
@@ -177,24 +202,40 @@ export const index = computed(() => {
 					click: () => {
 						document
 							.querySelector('button[aria-label="Notifications btn"]')
-							.click();
+							.click()
 						setTimeout(() => {
 							const tab = document.querySelectorAll(
 								'.PopoverContent [role="tab"]',
-							)[1];
-							tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-						}, 0);
+							)[1]
+							tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+						}, 0)
 					},
 				},
 			],
 		},
-	};
+
+		Theme: {
+			items: [
+				{
+					name: 'Dark Mode',
+					click: () => setTheme('dark'),
+					icon: LucideSun,
+					suffix: () => h(Badge, { label: 'beta', class: 'ml-auto' }),
+				},
+				{
+					name: 'Light Mode',
+					click: () => setTheme('light'),
+					icon: LucideMoon,
+				},
+			],
+		},
+	}
 
 	for (const [key, value] of Object.entries(integrations)) {
 		groups[key] = {
 			...value,
 			items: value.items.filter((item) => item.condition ?? true),
-		};
+		}
 	}
 
 	return Object.fromEntries(
@@ -207,5 +248,5 @@ export const index = computed(() => {
 					items: section.items.filter((item) => item.condition ?? true),
 				},
 			]),
-	);
-});
+	)
+})

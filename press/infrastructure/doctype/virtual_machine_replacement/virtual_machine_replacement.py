@@ -9,7 +9,10 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 import frappe
+from frappe import _
 from frappe.model.document import Document
+
+from press.utils.resource_deletion import ensure_resource_deletion_allowed
 
 if TYPE_CHECKING:
 	from press.infrastructure.doctype.virtual_machine_migration_step.virtual_machine_migration_step import (
@@ -45,6 +48,8 @@ class VirtualMachineReplacement(Document):
 
 	def before_insert(self):
 		self.validate_aws_only()
+		# The last steps terminate the old machine, so a block would leave the server stopped
+		ensure_resource_deletion_allowed(_("The old machine of this server"))
 		self.validate_existing_replacement()
 		self.add_steps()
 		self.create_machine_copy()
@@ -67,7 +72,9 @@ class VirtualMachineReplacement(Document):
 
 	def validate_aws_only(self):
 		if self.machine.cloud_provider != "AWS EC2":
-			frappe.throw("This feature is only available for AWS EC2")
+			frappe.throw(
+				"This feature is only available for servers hosted on AWS EC2. Please use an AWS EC2 server to continue."
+			)
 
 	def validate_existing_replacement(self):
 		if existing := frappe.get_all(

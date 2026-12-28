@@ -37,17 +37,17 @@
 		<div v-if="partnerLeadsList">
 			<ObjectList :options="partnerLeadsList" />
 		</div>
-		<div v-else class="text-base text-gray-600">
+		<div v-else class="text-base text-ink-gray-6">
 			No partner leads available.
 		</div>
 	</div>
 </template>
 <script>
-import ObjectList from '../ObjectList.vue';
-import { icon, renderDialog } from '../../utils/components';
-import NewPartnerLead from './NewPartnerLead.vue';
-import { NumberChart } from 'frappe-ui';
-import { h } from 'vue';
+import { NumberChart } from 'frappe-ui'
+import { h } from 'vue'
+import { icon, renderDialog } from '../../utils/components'
+import ObjectList from '../ObjectList.vue'
+import NewPartnerLead from './NewPartnerLead.vue'
 export default {
 	name: 'PartnerLeads',
 	components: {
@@ -59,25 +59,28 @@ export default {
 			return {
 				url: 'press.api.partner.get_lead_stats',
 				auto: true,
-			};
+			}
 		},
 		leadOwners() {
 			return {
 				url: 'press.api.partner.get_lead_owners',
 				auto: true,
 				initialData: [],
-			};
+			}
 		},
 	},
 	computed: {
 		partnerLeadsList() {
-			let leadOwners = this.$resources.leadOwners.data || [];
 			return {
 				resource() {
 					return {
 						url: 'press.api.partner.get_partner_leads',
 						auto: true,
 						initialData: [],
+						onError() {
+							// Drop the old rows, they do not match the new filters
+							this.$resources.list.setData([])
+						},
 						transform(data) {
 							return data.map((d) => {
 								return {
@@ -87,10 +90,10 @@ export default {
 									lead_source: d.lead_source || '',
 									status: d.status || '',
 									partner_team: d.partner_team || '',
-								};
-							});
+								}
+							})
 						},
-					};
+					}
 				},
 				columns: [
 					{
@@ -99,8 +102,8 @@ export default {
 						width: 0.6,
 						class: 'truncate',
 						format: (value) => {
-							if (!value) return '';
-							return value.length > 25 ? `${value.slice(0, 25)}...` : value;
+							if (!value) return ''
+							return value.length > 25 ? `${value.slice(0, 25)}...` : value
 						},
 					},
 					{
@@ -109,8 +112,8 @@ export default {
 						width: 0.6,
 						class: 'truncate',
 						format: (value) => {
-							if (!value) return '';
-							return value.length > 25 ? `${value.slice(0, 25)}...` : value;
+							if (!value) return ''
+							return value.length > 25 ? `${value.slice(0, 25)}...` : value
 						},
 					},
 					{
@@ -136,13 +139,14 @@ export default {
 						width: 0.6,
 						class: 'truncate',
 						format: (value) => {
-							if (!value) return '';
-							return value.length > 25 ? `${value.slice(0, 25)}...` : value;
+							if (!value) return ''
+							return value.length > 25 ? `${value.slice(0, 25)}...` : value
 						},
 						condition: () => Boolean(this.$team.doc.is_desk_user),
 					},
 				],
-				filterControls() {
+				filterControls: () => {
+					const leadOwners = this.$resources.leadOwners.data || []
 					return [
 						{
 							type: 'data',
@@ -153,6 +157,7 @@ export default {
 							type: 'select',
 							fieldname: 'status',
 							label: 'Status',
+							class: 'sm:w-48',
 							options: [
 								'All',
 								'Open',
@@ -172,6 +177,7 @@ export default {
 							type: 'select',
 							fieldname: 'source',
 							label: 'Lead Source',
+							class: 'sm:w-44',
 							options: [
 								{ label: 'All', value: 'All' },
 								{ label: 'Partner Owned', value: 'Partner Owned' },
@@ -183,6 +189,7 @@ export default {
 							type: 'select',
 							fieldname: 'lead_owner',
 							label: 'Lead Owner',
+							class: 'sm:w-44',
 							options: [
 								{ label: 'All', value: 'All' },
 								...leadOwners.map((owner) => ({
@@ -195,16 +202,17 @@ export default {
 							type: 'checkbox',
 							fieldname: 'is_starter_pack',
 							label: 'Starter Pack',
+							class: 'whitespace-nowrap',
 						},
-					];
+					]
 				},
 				onRowClick: (row) => {
 					this.$router.push({
 						name: 'LeadOverview',
 						params: { leadId: row.name },
-					});
+					})
 				},
-				primaryAction: () => {
+				primaryAction: ({ listResource: leads }) => {
 					return {
 						label: 'Add Lead',
 						variant: 'solid',
@@ -215,13 +223,17 @@ export default {
 							return renderDialog(
 								h(NewPartnerLead, {
 									modelValue: true,
+									onSuccess: () => {
+										leads.reload()
+										this.$resources.leadStats.reload()
+									},
 								}),
-							);
+							)
 						},
-					};
+					}
 				},
 				orderBy: 'modified desc',
-			};
+			}
 		},
 		statusTheme() {
 			return {
@@ -237,8 +249,8 @@ export default {
 				Lost: 'red',
 				Junk: 'gray',
 				Closed: 'gray',
-			};
+			}
 		},
 	},
-};
+}
 </script>

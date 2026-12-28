@@ -21,6 +21,7 @@ from frappe.utils import (
 	now_datetime,
 )
 
+from press.access.staff_roles import safe_for_readers
 from press.access.support_access import has_support_access
 from press.agent import Agent, AgentCallbackException, AgentRequestSkippedException
 from press.api.client import is_owned_by_team
@@ -32,13 +33,32 @@ from press.press.doctype.site_migration.site_migration import (
 	get_ongoing_migration,
 	process_site_migration_job_update,
 )
-from press.press.doctype.telegram_message.telegram_message import TelegramMessage
 from press.utils import log_error, timer
+from press.utils.redact import redact_secrets
+from press.utils.user import as_administrator
 
 AGENT_LOG_KEY = "agent-jobs"
 AGENT_JOB_TIMEOUT_HOURS = 4
+# fail_old_jobs gives up on a job this old, so the poller skips it too.
+# This is the real limit of a job's timeout: keep MAXIMUM_AGENT_JOB_TIMEOUT in press/agent.py
+# and the agent's MAX_TIMEOUT under it.
+STUCK_JOB_DAYS = 2
 
 BYPASS_AGENT_JOB_HALT = ["Change Bench Directory", "Remove Redis Localhost Bind"]
+
+FREE_TEXT_JOB_DATA_KEYS = ("output", "traceback", "command")
+
+# Jobs a team can cancel from the dashboard. Restricted to long running jobs whose
+# failure path Press already handles — Broken site, failed backup, or (for site
+# updates) an automatic recovery job that rolls the site back to the old bench.
+# App installs and standalone Migrate Site jobs are left out: they have no rollback,
+# so cancelling midway leaves a half migrated database.
+DASHBOARD_CANCELLABLE_JOB_TYPES = [
+	"Restore Site",
+	"New Site from Backup",
+	"Backup Site",
+	"Update Site Migrate",
+]
 
 
 class AgentJob(Document):
@@ -70,7 +90,9 @@ class AgentJob(Document):
 		server_type: DF.Link
 		site: DF.Link | None
 		start: DF.Datetime | None
-		status: DF.Literal["Undelivered", "Pending", "Running", "Success", "Failure", "Delivery Failure"]
+		status: DF.Literal[
+			"Undelivered", "Pending", "Running", "Success", "Failure", "Delivery Failure", "Cancelled"
+		]
 		traceback: DF.Code | None
 		upstream: DF.Link | None
 	# end: auto-generated types
@@ -114,6 +136,11 @@ class AgentJob(Document):
 
 		if server:
 			is_owned_by_team("Server", server, raise_exception=True)
+
+		# `bench` on its own gets the caller past the check above, so it needs an
+		# owner of its own — otherwise naming someone else's bench lists their jobs.
+		if bench and not has_support_access("Bench", bench):
+			is_owned_by_team("Bench", bench, raise_exception=True)
 
 		results = query.run(as_dict=1)
 		update_query_result_status_timestamps(results)
@@ -173,6 +200,7 @@ class AgentJob(Document):
 				return
 
 			data = json.loads(self.request_data)
+			add_certificate_files(data)
 			files = json.loads(self.request_files)
 
 			self.job_id = agent.request(self.request_method, self.request_path, data, files, agent_job=self)[
@@ -180,7 +208,7 @@ class AgentJob(Document):
 			]
 
 			self.status = "Pending"
-			self.save()
+			self.save(ignore_permissions=True)
 		except AgentRequestSkippedException:
 			self.retry_count = 0
 			self.set_status_and_next_retry_at()
@@ -188,7 +216,7 @@ class AgentJob(Document):
 		except Exception:
 			if 400 <= cint(self.flags.get("status_code", 0)) <= 499:
 				self.status = "Failure"
-				self.save()
+				self.save(ignore_permissions=True)
 				frappe.db.commit()
 
 				process_job_updates(self.name)
@@ -203,10 +231,14 @@ class AgentJob(Document):
 			else:
 				monitor = None
 
+			job = self.as_dict()
+			# The request carries passwords such as mariadb_root_password, and the log file keeps them
+			job.pop("request_data", None)
+			job.pop("request_files", None)
 			data = {
 				"monitor": monitor,
 				"timestamp": frappe.utils.now(),
-				"job": self.as_dict(),
+				"job": job,
 			}
 			serialized = json.dumps(data, sort_keys=True, default=str, separators=(",", ":"))
 			frappe.cache().rpush(AGENT_LOG_KEY, serialized)
@@ -232,7 +264,7 @@ class AgentJob(Document):
 		self.status = "Undelivered"
 		self.next_retry_at = next_retry_at
 
-		self.save()
+		self.save(ignore_permissions=True)
 		frappe.db.commit()
 
 	def create_agent_job_steps(self):
@@ -247,10 +279,34 @@ class AgentJob(Document):
 					"duration": "00:00:00",
 				}
 			)
-			doc.insert()
+			doc.insert(ignore_permissions=True)
+
+	def validate_retry(self):
+		from press.press.doctype.site_encryption_key_rotation.site_encryption_key_rotation import (
+			validate_retry,
+		)
+
+		self.validate_not_a_superseded_password_rotation()
+		validate_retry(self)
+
+	def validate_not_a_superseded_password_rotation(self):
+		# Resending an older rotation's db_password after a newer rotation would break the site
+		if self.job_type != "Update Site Configuration" or '"db_password"' not in (self.request_data or ""):
+			return
+		if frappe.db.exists(
+			"Agent Job",
+			{
+				"job_type": "Update Site Configuration",
+				"site": self.site,
+				"creation": (">", self.creation),
+				"request_data": ("like", '%"db_password"%'),
+			},
+		):
+			frappe.throw("A newer database password rotation exists for this site. Retry that job instead.")
 
 	@frappe.whitelist()
 	def retry(self):
+		self.validate_retry()
 		return frappe.get_doc(
 			{
 				"doctype": "Agent Job",
@@ -267,12 +323,18 @@ class AgentJob(Document):
 				"request_files": self.request_files,
 				"request_method": self.request_method,
 			}
-		).insert()
+		).insert(ignore_permissions=True)
 
 	@frappe.whitelist()
 	def retry_in_place(self):
+		self.validate_retry()
 		self.enqueue_http_request()
 		frappe.db.commit()
+
+	@frappe.whitelist()
+	@safe_for_readers
+	def get_agent_endpoint(self):
+		return Agent(self.server, server_type=self.server_type).get_request_url(f"jobs/{self.job_id}")
 
 	@frappe.whitelist()
 	def get_status(self):
@@ -299,13 +361,13 @@ class AgentJob(Document):
 	@frappe.whitelist()
 	def succeed_and_process_job_updates(self):
 		self.status = "Success"
-		self.save()
+		self.save(ignore_permissions=True)
 		self.process_job_updates()
 
 	@frappe.whitelist()
 	def fail_and_process_job_updates(self):
 		self.status = "Failure"
-		self.save()
+		self.save(ignore_permissions=True)
 		self.process_job_updates()
 
 	@frappe.whitelist()
@@ -314,8 +376,33 @@ class AgentJob(Document):
 
 	@frappe.whitelist()
 	def cancel_job(self):
-		agent = Agent(self.server, server_type=self.server_type)
-		agent.cancel_job(self.job_id)
+		if self.status not in ("Pending", "Running"):
+			frappe.throw(f"Can't cancel a job that is {self.status}")
+		if not frappe.local.system_user():
+			self.validate_dashboard_cancellation()
+
+		with as_administrator():
+			Agent(self.server, server_type=self.server_type).cancel_job(self.job_id)
+		self.add_comment("Info", "Cancelled the job")
+
+	def cancel_and_mark_cancelled(self, reason: str):
+		"""Stop the job and record it as Cancelled, which the agent can't report itself."""
+		if self.status in ("Pending", "Running") and self.job_id:
+			Agent(self.server, server_type=self.server_type).cancel_job(self.job_id)
+
+		self.status = "Cancelled"
+		self.save()
+		AgentJobStep = frappe.qb.DocType("Agent Job Step")
+		frappe.qb.update(AgentJobStep).set(AgentJobStep.status, "Failure").where(
+			(AgentJobStep.status == "Running") & (AgentJobStep.agent_job == self.name)
+		).run()
+		skip_pending_steps(self.name)
+		self.add_comment("Info", f"Cancelled the job: {reason}")
+		process_job_updates(self.name)
+
+	def validate_dashboard_cancellation(self):
+		if self.job_type not in DASHBOARD_CANCELLABLE_JOB_TYPES:
+			frappe.throw(f"{self.job_type} jobs can't be cancelled")
 
 	def on_trash(self):
 		steps = frappe.get_all("Agent Job Step", filters={"agent_job": self.name})
@@ -376,6 +463,19 @@ class AgentJob(Document):
 		return bool(frappe.db.get_value(self.server_type, self.server, "public"))
 
 
+def add_certificate_files(data: dict | list[dict]):
+	"""Request data stores only the name of the document, so that no private key stays in the job."""
+	for host in data if isinstance(data, list) else [data]:
+		if isinstance(host, dict) and "tls_certificate" in host:
+			certificate = frappe.get_doc("TLS Certificate", host.pop("tls_certificate"))
+			host["certificate"] = certificate.get_agent_files()
+		elif isinstance(host, dict) and "deploy_candidate" in host:
+			from press.press.doctype.deploy_candidate.deploy_candidate import DeployCandidate
+
+			candidate = DeployCandidate("Deploy Candidate", host.pop("deploy_candidate"))
+			host["certificate"] = candidate.get_certificate()
+
+
 def job_detail(job):
 	job = frappe.get_doc("Agent Job", job)
 	steps = []
@@ -404,7 +504,7 @@ def job_detail(job):
 
 	if job.status == "Pending":
 		current = {"name": job.job_type, "status": "Waiting", "index": -1}
-	elif job.status in ("Success", "Failure"):
+	elif job.status in ("Success", "Failure", "Cancelled"):
 		current = {"name": job.job_type, "status": job.status, "index": len(steps)}
 
 	current["total"] = len(steps)
@@ -566,15 +666,14 @@ def populate_output_cache(polled_job, job):
 				output = command.get("output", "").strip()
 				if output:
 					lines.append(output)
-			frappe.cache.hset("agent_job_step_output", step.name, "\n".join(lines))
+			frappe.cache.hset("agent_job_step_output", step.name, redact_secrets("\n".join(lines)))
 
 
 def filter_active_servers(servers):
 	# Prepare list of all_active_servers for each server_type
 	# Return servers that are in all_active_servers
-	server_types = [server.server_type for server in servers]
 	all_active_servers = {}
-	for server_type in server_types:
+	for server_type in {server.server_type for server in servers}:
 		all_active_servers[server_type] = set(frappe.get_all(server_type, {"status": "Active"}, pluck="name"))
 
 	active_servers = []
@@ -600,7 +699,10 @@ def poll_pending_jobs():
 	"""
 	Poll pending job fetches the status of Pending Jobs from all servers.
 	"""
-	filters = {"status": ("in", ["Pending", "Running", "Undelivered"])}
+	filters = {
+		"status": ("in", ["Pending", "Running", "Undelivered"]),
+		"creation": (">=", add_days(None, -STUCK_JOB_DAYS)),
+	}
 	if random.random() > 0.1:
 		# Experimenting with fewer polls (only for backup jobs)
 		# Reduce poll frequency for Backup Site jobs
@@ -635,31 +737,30 @@ def fail_old_jobs():
 			process_job_updates(job)
 		frappe.db.commit()
 
-	failed_jobs = frappe.db.get_values(
+	failed_jobs = frappe.db.get_all(
 		"Agent Job",
 		{
 			"status": ("in", ["Pending", "Running"]),
 			"job_id": ("!=", 0),
-			"creation": ("<", add_days(None, -2)),
+			"creation": ("<", add_days(None, -STUCK_JOB_DAYS)),
 		},
-		"name",
 		limit=100,
 		order_by="RAND()",
-		pluck=True,
+		pluck="name",
 	)
 	update_status(failed_jobs, "Failure")
 
-	delivery_failed_jobs = frappe.db.get_values(
+	delivery_failed_jobs = frappe.db.get_all(
 		"Agent Job",
 		{
 			"job_id": 0,
-			"creation": ("<", add_days(None, -2)),
-			"status": ("!=", "Delivery Failure"),
+			"creation": ("<", add_days(None, -STUCK_JOB_DAYS)),
+			# A 4xx answer finishes a job with job_id 0, so skip finished jobs
+			"status": ("in", ["Undelivered", "Pending", "Running"]),
 		},
-		"name",
 		limit=100,
 		order_by="RAND()",
-		pluck=True,
+		pluck="name",
 	)
 
 	update_status(delivery_failed_jobs, "Delivery Failure")
@@ -712,8 +813,32 @@ def lock_doc_updated_by_job(job_name):
 	return None
 
 
+def redact_job_data(data):
+	# Only the free text fields, at any depth; other keys carry results that callbacks read back
+	if isinstance(data, dict):
+		return {key: _redact_job_value(key, value) for key, value in data.items()}
+	if isinstance(data, list):
+		return [redact_job_data(item) for item in data]
+	return data
+
+
+def _redact_job_value(key, value):
+	# Some steps nest results, e.g. {"tables": {table: {"command": ...}}}
+	if key in FREE_TEXT_JOB_DATA_KEYS and _is_text(value):
+		return redact_secrets(value)
+	return redact_job_data(value)
+
+
+def _is_text(value):
+	# An argv list can hold ints (ports) or None, but not nested results
+	if isinstance(value, list | tuple):
+		return not any(isinstance(part, dict | list | tuple) for part in value)
+	return isinstance(value, str)
+
+
 def update_job(job_name, job):
-	job_data = json.dumps(job["data"], indent=4, sort_keys=True)
+	data = redact_job_data(job["data"])
+	job_data = json.dumps(data, indent=4, sort_keys=True)
 	frappe.db.set_value(
 		"Agent Job",
 		job_name,
@@ -723,8 +848,8 @@ def update_job(job_name, job):
 			"duration": job["duration"],
 			"status": job["status"],
 			"data": job_data,
-			"output": job["data"].get("output"),
-			"traceback": job["data"].get("traceback"),
+			"output": data.get("output"),
+			"traceback": data.get("traceback"),
 		},
 	)
 
@@ -753,13 +878,14 @@ def update_steps(job_name, job):
 
 
 def update_step(step_name, step):
-	step_data = json.dumps(step["data"], indent=4, sort_keys=True)
+	data = redact_job_data(step["data"])
+	step_data = json.dumps(data, indent=4, sort_keys=True)
 
 	output = None
 	traceback = None
-	if isinstance(step["data"], dict):
-		traceback = to_str(step["data"].get("traceback", ""))
-		output = to_str(step["data"].get("output", ""))
+	if isinstance(data, dict):
+		traceback = redact_secrets(to_str(data.get("traceback", "")))
+		output = redact_secrets(to_str(data.get("output", "")))
 
 	frappe.db.set_value(
 		"Agent Job Step",
@@ -777,11 +903,10 @@ def update_step(step_name, step):
 
 
 def skip_pending_steps(job_name):
-	frappe.db.sql(
-		"""UPDATE  `tabAgent Job Step` SET  status = 'Skipped'
-		WHERE status = 'Pending' AND agent_job = %s""",
-		job_name,
-	)
+	AgentJobStep = frappe.qb.DocType("Agent Job Step")
+	frappe.qb.update(AgentJobStep).set(AgentJobStep.status, "Skipped").where(
+		(AgentJobStep.status == "Pending") & (AgentJobStep.agent_job == job_name)
+	).run()
 
 
 def get_next_retry_at(job_retry_count):
@@ -888,6 +1013,8 @@ def get_undelivered_jobs_for_server(server, job_types):
 			"server_type": server.server_type,
 			"retry_count": (">", 0),
 			"job_type": ("in", job_types),
+			# fail_old_jobs gives up on these; a late retry would run a stale request
+			"creation": (">", add_days(None, -STUCK_JOB_DAYS)),
 		},
 		["name", "job_type"],
 		ignore_ifnull=True,  # job type is mandatory and next_retry_at has to be set for retry
@@ -974,6 +1101,7 @@ def process_job_updates(job_name: str, response_data: dict | None = None):  # no
 		)
 		from press.press.doctype.database_server.database_server import (
 			process_add_binlogs_to_indexer_agent_job_update,
+			process_purge_binlogs_by_size_limit_job_update,
 			process_remove_binlogs_from_indexer_agent_job_update,
 		)
 		from press.press.doctype.deploy_candidate_build.deploy_candidate_build import DeployCandidateBuild
@@ -981,6 +1109,9 @@ def process_job_updates(job_name: str, response_data: dict | None = None):  # no
 			process_logical_replication_backup_activate_site_job_update,
 			process_logical_replication_backup_deactivate_site_job_update,
 			process_logical_replication_backup_update_database_host_job_update,
+		)
+		from press.press.doctype.mariadb_audit_log.mariadb_audit_log import (
+			process_upload_audit_logs_to_s3_job_update,
 		)
 		from press.press.doctype.mariadb_binlog.mariadb_binlog import (
 			process_upload_binlogs_to_s3_job_update,
@@ -994,7 +1125,10 @@ def process_job_updates(job_name: str, response_data: dict | None = None):  # no
 		from press.press.doctype.proxy_server.proxy_server import (
 			process_update_nginx_job_update,
 		)
-		from press.press.doctype.server.server import process_new_server_job_update
+		from press.press.doctype.server.server import (
+			process_cleanup_unused_files_job_update,
+			process_new_server_job_update,
+		)
 		from press.press.doctype.server_snapshot_recovery.server_snapshot_recovery import (
 			process_backup_database_from_snapshot_job_callback,
 			process_backup_files_from_snapshot_job_callback,
@@ -1044,6 +1178,8 @@ def process_job_updates(job_name: str, response_data: dict | None = None):  # no
 			return
 		elif job.job_type == "Add Upstream to Proxy":
 			process_new_server_job_update(job)
+		elif job.job_type == "Cleanup Unused Files":
+			process_cleanup_unused_files_job_update(job)
 		elif job.job_type == "New Bench":
 			process_new_bench_job_update(job)
 		elif job.job_type == "Archive Bench":
@@ -1110,6 +1246,8 @@ def process_job_updates(job_name: str, response_data: dict | None = None):  # no
 			AppPatch.process_patch_app(job)
 		elif job.job_type == "Run Remote Builder":
 			DeployCandidateBuild.process_run_build(job, response_data)
+		elif job.job_type == "Run Patch Build":
+			DeployCandidateBuild.process_run_patch_build(job, response_data)
 		elif job.job_type == "Create User":
 			process_create_user_job_update(job)
 		elif job.job_type == "Complete Setup Wizard":
@@ -1120,6 +1258,26 @@ def process_job_updates(job_name: str, response_data: dict | None = None):  # no
 			Bench.process_recover_update_inplace(job)
 		elif job.job_type == "Fetch Database Table Schema":
 			process_fetch_database_table_schema_job_update(job)
+		elif job.job_type == "Prune Logs":
+			from press.press.doctype.site.log_pruning import process_prune_logs_job_update
+
+			process_prune_logs_job_update(job)
+		elif job.job_type == "Prune Files":
+			from press.press.doctype.site.file_pruning import process_prune_files_job_update
+
+			process_prune_files_job_update(job)
+		elif job.job_type == "Rotate Encryption Key":
+			from press.press.doctype.site_encryption_key_rotation.site_encryption_key_rotation import (
+				process_rotate_encryption_key_job_update,
+			)
+
+			process_rotate_encryption_key_job_update(job)
+		elif job.job_type == "Fetch Backup Jobs":
+			from press.press.doctype.site_backup.backup_history import (
+				process_fetch_backup_jobs_update,
+			)
+
+			process_fetch_backup_jobs_update(job)
 		elif job.job_type in [
 			"Create Database User",
 			"Remove Database User",
@@ -1150,6 +1308,10 @@ def process_job_updates(job_name: str, response_data: dict | None = None):  # no
 			process_remove_binlogs_from_indexer_agent_job_update(job)
 		elif job.job_type == "Upload Binlogs To S3":
 			process_upload_binlogs_to_s3_job_update(job)
+		elif job.job_type == "Purge Binlogs By Size Limit":
+			process_purge_binlogs_by_size_limit_job_update(job)
+		elif job.job_type == "Upload Audit Logs To S3":
+			process_upload_audit_logs_to_s3_job_update(job)
 		elif job.job_type == "Search Sites In Snapshot":
 			process_search_sites_in_snapshot_job_callback(job)
 		elif job.job_type == "Backup Database From Snapshot":
@@ -1233,6 +1395,8 @@ def update_job_step_status():
 
 def on_doctype_update():
 	frappe.db.add_index("Agent Job", ["status", "server"])
+	# Covers poll_pending_jobs, so it reads no table rows
+	frappe.db.add_index("Agent Job", ["status", "creation", "job_type", "server", "server_type"])
 	frappe.db.add_index("Agent Job", ["reference_doctype", "reference_name"])
 	# We don't need modified index, it's harmful on constantly updating tables
 	frappe.db.sql_ddl("drop index if exists modified on `tabAgent Job`")
@@ -1259,7 +1423,6 @@ def flush():
 	try:
 		# Fetch all entries without removing from cache
 		logs = frappe.cache().lrange(AGENT_LOG_KEY, 0, -1)
-		print("LOGS", logs)
 		if logs:
 			logs = list(map(frappe.safe_decode, logs))
 			with open(log_file, "a", os.O_NONBLOCK) as f:
@@ -1286,54 +1449,24 @@ def update_query_result_status_timestamps(results):
 			result.end = convert_utc_to_system_timezone(result.end).replace(tzinfo=None)
 
 
-def agent_poll_count_stats(from_datetime, to_datetime, min_count, duration):
-	rows = frappe.get_all(
-		"Scheduled Job Log",
-		filters=[
-			["creation", ">=", from_datetime],
-			["creation", "<", to_datetime],
-			["scheduled_job_type", "=", "agent_job.poll_pending_jobs"],
-		],
-		fields=["DATE_FORMAT(creation, '%Y-%m-%d %H:%i:00') as timestamp", "count(*) as count"],
-		order_by="timestamp ASC",
-		group_by="timestamp",
-	)
-	found = {frappe.utils.get_datetime(row["timestamp"]): row["count"] for row in rows}
-	total_count = sum(found.values())
-	average_count = total_count / len(found)
-	filtered_data = {key: value for key, value in found.items() if value < 10}
-	sorted_dict = dict(sorted(filtered_data.items(), key=lambda item: item[1]))
-	top_min_count = dict(list(sorted_dict.items())[:min_count])
+@frappe.whitelist()
+def cancel_job_from_dashboard(name: str):
+	"""Cancel a job from the job page.
 
-	telegram_message = f"""Agent Polling Count {duration} Report
+	Agent Job grants a dashboard user no permission at all, so frappe refuses
+	the read that `run_doc_method` does before it calls the method. The team
+	check runs here instead, against the site the job belongs to, and the
+	cancel itself runs as Administrator.
 
-	Average Count: {average_count:.2f}
-
-	Top {min_count} Minimum Values (≤10):
+	`frappe.get_doc` reads a dict as a new document, so the name is checked here
+	rather than left to the annotation, which frappe validates only in a request.
 	"""
+	if not isinstance(name, str):
+		frappe.throw("Job name must be a string", frappe.ValidationError)
 
-	if top_min_count:
-		for i, item in enumerate(top_min_count, 1):
-			timestamp_str = frappe.utils.format_datetime(item, "dd MMM yyyy, HH:mm")
-			telegram_message = telegram_message + f"\n{i}. 🕒 {timestamp_str} → Count: {top_min_count[item]}"
-	else:
-		telegram_message = telegram_message + "\nNo entries found with count ≤ 10"
+	job: AgentJob = frappe.get_doc("Agent Job", name)
+	if not has_support_access("Site", job.site):
+		is_owned_by_team("Site", job.site, raise_exception=True)
 
-	telegram_message = telegram_message + f"\n\nFound {len(filtered_data)} entries with count ≤ 10"
-	TelegramMessage.enqueue(message=telegram_message, topic="Signups")
-
-
-def agent_poll_count_stats_hourly():
-	min_count = 3
-	duration = "Hourly"
-	start_time = frappe.utils.add_to_date(None, hours=-1)
-	end_time = frappe.utils.add_to_date(None, minutes=-1)
-	agent_poll_count_stats(start_time, end_time, min_count, duration)
-
-
-def agent_poll_count_stats_daily():
-	min_count = 12
-	duration = "Daily"
-	start_time = frappe.utils.add_to_date(None, hours=-24)
-	end_time = frappe.utils.add_to_date(None, minutes=-1)
-	agent_poll_count_stats(start_time, end_time, min_count, duration)
+	job.validate_dashboard_cancellation()
+	job.cancel_job()

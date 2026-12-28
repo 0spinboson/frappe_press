@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import typing
 
 import frappe
@@ -12,15 +13,14 @@ from frappe.handler import run_doc_method as _run_doc_method
 from frappe.model import child_table_fields, default_fields
 from frappe.model.base_document import get_controller
 from frappe.monitor import add_data_to_monitor
-from frappe.query_builder.terms import ValueWrapper
 from frappe.utils import cstr
 from pypika.queries import QueryBuilder
 
-from press.access import dashboard_access_rules
+from press.access import SECTIONS, dashboard_access_rules, ownership
 from press.access.support_access import has_support_access
 from press.exceptions import TeamHeaderNotInRequestError
 from press.guards import role_guard
-from press.guards.role_guard.document import has_user_permission
+from press.guards.role_guard.notification import restrict_to_roles
 from press.telemetry import sentry
 from press.utils import has_role
 
@@ -62,6 +62,7 @@ ALLOWED_DOCTYPES = [
 	"Database Server",
 	"Ansible Play",
 	"Server Plan",
+	"S3 Storage Plan",
 	"Release Group Variable",
 	"Resource Tag",
 	"Press Tag",
@@ -87,6 +88,7 @@ ALLOWED_DOCTYPES = [
 	"Razorpay Mandate",
 	"Partner Certificate",
 	"Partner Payment Payout",
+	"Partner Tier",
 	"Deploy Candidate Build",
 	"Partner Lead",
 	"Partner Lead Type",
@@ -106,7 +108,15 @@ ALLOWED_DOCTYPES = [
 	"New Bench Queue",
 	"Partner Audit",
 	"Partner Non Conformance",
+	"Team Member Resource",
+	"Release Pipeline",
+	"Site Plan Change",
+	"Plan Change",
 ]
+
+# What a dashboard save carries along but never means to write: the standard
+# fields, and the access sections `dashboard_access_rules` adds in `get`.
+READ_ONLY_FIELDS = frozenset([*default_fields, *child_table_fields, *SECTIONS])
 
 whitelisted_methods = set()
 
@@ -124,10 +134,8 @@ def get_list(
 ):
 	if filters is None:
 		filters = {}
-
-	# these doctypes doesn't have a team field to filter by but are used in get or run_doc_method
-	if doctype in ["Team", "User SSH Key"]:
-		return []
+	start = as_non_negative_int(start, "start")
+	limit = as_non_negative_int(limit, "limit")
 
 	context_data = {
 		"doctype": doctype,
@@ -150,11 +158,13 @@ def get_list(
 
 	meta = frappe.get_meta(doctype)
 	if meta.istable and not (filters.get("parenttype") and filters.get("parent")):
-		frappe.throw("parenttype and parent are required to get child records")
+		frappe.throw(
+			"To fetch child table records, please provide both 'parenttype' and 'parent' in the filters."
+		)
 
 	apply_team_filter = not (
 		filters.get("skip_team_filter_for_system_user_and_support_agent")
-		and (frappe.local.system_user() or has_role("Press Support Agent"))
+		and (frappe.local.system_user() or has_role("Press Employee"))
 	)
 	if apply_team_filter and meta.has_field("team"):
 		valid_filters.team = frappe.local.team().name
@@ -203,25 +213,14 @@ def get_list_query(
 		doctype, filters=valid_filters, fields=valid_fields, offset=start, limit=limit, order_by=order_by
 	)
 
-	if meta.istable and frappe.get_meta(filters.get("parenttype")).has_field("team"):
-		ParentDocType = frappe.qb.DocType(filters.get("parenttype"))
-		ChildDocType = frappe.qb.DocType(doctype)
+	query = ownership.scope_query(doctype, meta, filters, query)
 
-		query = (
-			query.join(ParentDocType)
-			.on(ParentDocType.name == ChildDocType.parent)
-			.where(ParentDocType.team == frappe.local.team().name)
-		)
-
-	restricted_doctypes = ("Site", "Release Group", "Server")
-	if doctype in restricted_doctypes and role_guard.is_restricted() and not has_user_permission(doctype):
-		permitted_documents = role_guard.permitted_documents(doctype)
-		if not permitted_documents:
-			query = query.where(ValueWrapper(1) == 0)  # Hack!
-		else:
-			QueryDoctype = frappe.qb.DocType(doctype)
-			query = query.where(QueryDoctype.name.isin(permitted_documents))
-
+	if doctype in role_guard.LIMITED_DOCTYPES:
+		return role_guard.filter_permitted(query, doctype, frappe.qb.DocType(doctype).name)
+	if doctype == "Bench":
+		return role_guard.filter_permitted(query, "Release Group", frappe.qb.DocType("Bench").group)
+	if doctype == "Press Notification":
+		return restrict_to_roles(query)
 	return query
 
 
@@ -245,7 +244,7 @@ def get(doctype, name):  # noqa: C901
 	check_permissions(doctype)
 	is_support = has_support_access(doctype, name)
 	is_system_user = frappe.local.system_user()
-	check_permission = not (is_system_user or is_support)
+	check_permission = not (is_system_user or is_support or doctype in ownership.OWNERSHIP_READ_DOCTYPES)
 
 	try:
 		doc = frappe.get_doc(doctype, name, check_permission=check_permission)
@@ -255,12 +254,8 @@ def get(doctype, name):  # noqa: C901
 			return controller.on_not_found(name)
 		raise
 
-	if (
-		not (is_system_user or is_support)
-		and frappe.get_meta(doctype).has_field("team")
-		and doc.team != frappe.local.team().name
-	):
-		raise_not_permitted()
+	if not (is_system_user or is_support):
+		check_document_access(doctype, name, doc=doc)
 
 	fields = tuple(default_fields)
 	if hasattr(doc, "dashboard_fields"):
@@ -297,20 +292,9 @@ def insert(doc=None):
 
 	doc = frappe._dict(doc)
 	if frappe.is_table(doc.doctype):
-		if not (doc.parenttype and doc.parent and doc.parentfield):
-			frappe.throw(frappe._("Parenttype, Parent and Parentfield are required to insert a child record"))
+		return insert_child(doc)
 
-		# inserting a child record
-		parent = frappe.get_doc(doc.parenttype, doc.parent)
-
-		if frappe.get_meta(parent.doctype).has_field("team") and parent.team != frappe.local.team().name:
-			raise_not_permitted()
-
-		parent.append(doc.parentfield, doc)
-		parent.save()
-		return get(parent.doctype, parent.name)
-
-	_doc = frappe.get_doc(doc)
+	_doc = frappe.get_doc(filter_insertable_fields(doc.doctype, doc))
 
 	if frappe.get_meta(doc.doctype).has_field("team"):
 		if not _doc.team:
@@ -319,8 +303,31 @@ def insert(doc=None):
 		if not frappe.local.system_user():
 			# don't allow dashboard user to set any other team
 			_doc.team = frappe.local.team().name
+
+	if not frappe.local.system_user():
+		# don't allow a dashboard user to create an already-submitted document
+		_doc.docstatus = 0
+
+	if not frappe.local.system_user() and hasattr(_doc, "validate_dashboard_insert"):
+		_doc.validate_dashboard_insert()
+
 	_doc.insert()
 	return get(_doc.doctype, _doc.name)
+
+
+def insert_child(doc):
+	if not frappe.local.system_user():
+		raise_not_permitted()
+
+	if not (doc.parenttype and doc.parent and doc.parentfield):
+		frappe.throw(frappe._("Parenttype, Parent and Parentfield are required to insert a child record"))
+
+	parent = frappe.get_doc(doc.parenttype, doc.parent)
+	check_document_write_access(parent.doctype, parent.name)
+
+	parent.append(doc.parentfield, doc)
+	parent.save()
+	return get(parent.doctype, parent.name)
 
 
 @frappe.whitelist(methods=["POST", "PUT"])
@@ -335,13 +342,13 @@ def set_value(doctype: str, name: str, fieldname: dict | str, value: str | None 
 	add_data_to_monitor(press_api_client_method="set_value", press_api_client_payload=context_data)
 	sentry.set_context("press_client", {"method": "set_value", "data": context_data})
 	check_permissions(doctype)
-	check_document_access(doctype, name)
+	if not has_support_access(doctype, name):
+		check_document_write_access(doctype, name)
 
-	for field in fieldname:
-		# fields mentioned in dashboard_fields are allowed to be set via set_value
-		is_allowed_field(doctype, field)
+	values = writable_values(values_being_set(fieldname, value))
+	check_editable_fields(doctype, list(values))
 
-	_set_value(doctype, name, fieldname, value)
+	_set_value(doctype, name, values, None)
 
 	# frappe set_value returns just the doc and not press's overriden `get_doc`
 	return get(doctype, name)
@@ -352,7 +359,8 @@ def delete(doctype: str, name: str):
 	method = "delete"
 
 	check_permissions(doctype)
-	check_document_access(doctype, name)
+	if not has_support_access(doctype, name):
+		check_document_write_access(doctype, name)
 	check_dashboard_actions(doctype, name, method)
 
 	_run_doc_method(dt=doctype, dn=name, method=method, args=None)
@@ -369,15 +377,13 @@ def run_doc_method(dt: str, dn: str, method: str, args: dict | None = None):
 	add_data_to_monitor(press_api_client_method="run_doc_method", press_api_client_payload=context_data)
 	sentry.set_context("press_client", {"method": "run_doc_method", "data": context_data})
 
-	check_permissions(dt)
-	check_document_access(dt, dn)
-	check_dashboard_actions(dt, dn, method)
+	check_doc_method_access(dt, dn, method)
 
 	_run_doc_method(
 		dt=dt,
 		dn=dn,
 		method=method,
-		args=fix_args(method, args),
+		args=fix_args(dt, dn, method, args),
 	)
 
 	frappe.response.docs = [get(dt, dn)]
@@ -402,6 +408,20 @@ def search_link(
 	add_data_to_monitor(press_api_client_method="search_link", press_api_client_payload=context_data)
 	sentry.set_context("press_client", {"method": "search_link", "data": context_data})
 
+	q = link_query(doctype, query, filters, order_by, page_length)
+	if frappe.get_meta(doctype).has_field("team"):
+		q = q.where(frappe.qb.DocType(doctype).team == frappe.local.team().name)
+	return q.run(as_dict=1)
+
+
+def link_query(
+	doctype: str,
+	query: str | None = None,
+	filters: dict | None = None,
+	order_by: str | None = None,
+	page_length: int | None = None,
+):
+	"""The query of `search_link` without the team filter. The caller must limit it to the documents it may show."""
 	check_permissions(doctype)
 	if doctype == "Team" and not frappe.local.system_user():
 		raise_not_permitted()
@@ -427,40 +447,38 @@ def search_link(
 		q = q.where(DocType.enabled == 1)
 	if meta.has_field("disabled"):
 		q = q.where(DocType.disabled != 1)
-	if meta.has_field("team") and (not frappe.local.system_user() or 1):
-		q = q.where(DocType.team == frappe.local.team().name)
 	if query:
 		condition = DocType.name.like(f"%{query}%")
 		if meta.title_field:
 			condition = condition | DocType[meta.title_field].like(f"%{query}%")
 		q = q.where(condition)
-	return q.run(as_dict=1)
+	return q
 
 
-def check_document_access(doctype: str, name: str):
+def check_document_access(doctype: str, name: str, doc=None):
 	if frappe.local.system_user():
 		return
 
-	team = ""
-	meta = frappe.get_meta(doctype)
-	if meta.has_field("team"):
-		team = frappe.db.get_value(doctype, name, "team")
-	elif meta.has_field("bench"):
-		bench = frappe.db.get_value(doctype, name, "bench")
-		team = frappe.db.get_value("Bench", bench, "team")
-	elif meta.has_field("group"):
-		group = frappe.db.get_value(doctype, name, "group")
-		team = frappe.db.get_value("Release Group", group, "team")
-	else:
-		return
+	if not ownership.has_document_access(doctype, name, doc=doc):
+		raise_not_permitted()
 
-	if team == frappe.local.team().name:
-		return
 
-	if has_support_access(doctype, name):
-		return
+def check_document_write_access(doctype: str, name: str):
+	# Reference data is the same for every team, so no team gets to change it.
+	if doctype in ownership.GLOBAL_DOCTYPES and not frappe.local.system_user():
+		raise_not_permitted()
 
-	raise_not_permitted()
+	check_document_access(doctype, name)
+	if not role_guard.permits(doctype, name):
+		raise_not_permitted()
+
+
+def check_doc_method_access(doctype: str, name: str, method: str):
+	"""The checks the dashboard runs before it calls a document's method."""
+	check_permissions(doctype)
+	if not has_support_access(doctype, name):
+		check_document_write_access(doctype, name)
+	check_dashboard_actions(doctype, name, method)
 
 
 def check_dashboard_actions(doctype, name, method):
@@ -481,6 +499,15 @@ def apply_custom_filters(doctype, query, **list_args):
 		return controller.get_list_query(query)
 
 	return query
+
+
+def as_non_negative_int(value, name: str) -> int:
+	"""Paging values go into the SQL text as is, so accept only whole numbers."""
+	digits = isinstance(value, str) and value.isascii() and value.isdigit()
+	whole = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+	if not (digits or whole):
+		frappe.throw(f"{name} must be a non-negative integer", frappe.ValidationError)
+	return int(value)
 
 
 def validate_filters(doctype, filters):
@@ -532,6 +559,52 @@ def is_allowed_field(doctype, field):
 	return False
 
 
+def values_being_set(fieldname: dict | str, value: str | None) -> dict:
+	"""What `set_value` was asked to write, however it was called.
+
+	It takes either a mapping or a single fieldname with its value, and a
+	fieldname that parses as JSON is treated as the mapping.
+	"""
+	if isinstance(fieldname, dict):
+		return fieldname
+
+	if value:
+		return {fieldname: value}
+
+	try:
+		values = json.loads(fieldname)
+	except (TypeError, ValueError):
+		values = None
+
+	return values if isinstance(values, dict) else {fieldname: ""}
+
+
+def writable_values(values: dict) -> dict:
+	"""Leave out what the dashboard sends back without meaning to write it.
+
+	A dashboard editor saves by posting the whole document it read, so the
+	standard fields and the access sections `get` adds ride along with the
+	edited ones. Refusing the write over those would fail every such save, and
+	honouring them would let a request rewrite `owner` or `docstatus`.
+	"""
+	return {field: value for field, value in values.items() if field not in READ_ONLY_FIELDS}
+
+
+def check_editable_fields(doctype: str, fields: list[str]):
+	"""Refuse to write a field the doctype hasn't offered up for editing.
+
+	`dashboard_fields` says what the dashboard may read, which is a much longer
+	list than what it may write — a site shows its plan, server and team without
+	anyone being allowed to set them from here. Doctypes name the writable ones
+	in `dashboard_editable_fields`, and everything else is refused.
+	"""
+	editable = getattr(get_controller(doctype), "dashboard_editable_fields", ())
+
+	for field in fields:
+		if field not in editable:
+			frappe.throw(f"{doctype}.{field} cannot be edited from the dashboard", frappe.PermissionError)
+
+
 def is_allowed_linked_field(doctype, field):
 	linked_field = linked_field_fieldname = None
 	if " as " in field:
@@ -560,6 +633,29 @@ def is_allowed_table_field(doctype, field):
 			if not is_allowed_field(table_doctype, table_field):
 				return False
 	return True
+
+
+def filter_insertable_fields(doctype, doc):
+	"""Restrict a dashboard-submitted insert payload to a doctype's explicit
+	create-time allowlist.
+
+	Unlike `is_allowed_field` (used for reads and filters), this doesn't fall
+	back to Frappe's `default_fields` — that list includes `docstatus`, which
+	is exactly the field a dashboard user must never get to set directly.
+	System users (Desk, scripts) are trusted with the full payload, as before.
+	"""
+	if frappe.local.system_user():
+		return doc
+
+	controller = get_controller(doctype)
+	insertable_fields = getattr(controller, "dashboard_insert_fields", ())
+
+	filtered = frappe._dict({"doctype": doctype})
+	for field in insertable_fields:
+		if field in doc:
+			filtered[field] = doc[field]
+
+	return filtered
 
 
 def check_permissions(doctype):
@@ -605,11 +701,12 @@ def dashboard_whitelist(allow_guest=False, xss_safe=False, methods=None):
 	return wrapper
 
 
-def fix_args(method, args):
-	# This is a fixer function. Certain callers of `run_doc_method`
-	# pass duplicates of the passed kwargs in the `args` arg.
-	#
-	# This causes "got multiple values for argument 'method'"
+def fix_args(dt, dn, method, args):
+	# frappe-ui's `submit()` with no params re-sends the last request, so `args`
+	# arrives as `{dt, dn, method, args}`, once more for each repeat call.
+	while isinstance(args, dict) and args.get("dt") == dt and args.get("dn") == dn:
+		args = args.get("args")
+
 	if not isinstance(args, dict):
 		return args
 

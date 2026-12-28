@@ -39,6 +39,8 @@ class BenchUpdate(Document):
 		if not self.is_new():
 			return
 
+		self.validate_sites_of_group()
+		self.validate_apps_of_group()
 		self.validate_pending_updates()
 		self.validate_pending_site_updates()
 
@@ -51,6 +53,20 @@ class BenchUpdate(Document):
 
 		site = self.sites[0].site  # validation should throw if no sites
 		self.bench = frappe.get_value("Site", site, "bench")
+
+	def validate_sites_of_group(self):
+		for row in self.sites:
+			if frappe.db.get_value("Site", row.site, "group") != self.group:
+				frappe.throw(f"Site {row.site} is not on this bench group", frappe.PermissionError)
+
+	def validate_apps_of_group(self):
+		# A row takes its source from the release
+		sources = frappe.get_all("Release Group App", {"parent": self.group}, pluck="source")
+		for row in self.apps:
+			if frappe.db.get_value("App Release", row.release, "source") not in sources:
+				frappe.throw(
+					f"App {row.app} is not from a source of this bench group", frappe.PermissionError
+				)
 
 	def validate_pending_updates(self):
 		if frappe.get_doc("Release Group", self.group).deploy_in_progress:
@@ -90,6 +106,7 @@ class BenchUpdate(Document):
 		validate_pre_candidate_checks: bool = True,
 		create_build: bool = True,
 		ignore_permissions: bool = False,
+		trigger_patch_deploy: bool = False,
 	) -> str:
 		"""Creates and returns candidate name or build name depending on the point of invocation."""
 		rg: ReleaseGroup = frappe.get_doc("Release Group", self.group)
@@ -112,7 +129,17 @@ class BenchUpdate(Document):
 			# In case we are not scheduling build from here (eg. new build flow) return candidate name here
 			return candidate.name
 
-		deploy = candidate.schedule_build_and_deploy(ignore_permissions=ignore_permissions)
+		deploy = (
+			candidate.schedule_build_and_deploy(ignore_permissions=ignore_permissions)
+			if not trigger_patch_deploy
+			else candidate.trigger_patch_deploy(ignore_permissions=ignore_permissions)
+		)
+
+		# Trigger patch deploy can return error if the builds are suspended
+		if deploy.get("error"):
+			raise Exception(
+				deploy.get("message", "Build could not be initiated for the deploy candidate."),
+			)
 
 		return deploy["name"]
 

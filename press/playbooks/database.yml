@@ -4,11 +4,11 @@
   become: yes
   become_user: root
   gather_facts: yes
-  vars:
-    ansible_python_interpreter: auto_silent
   roles:
     - role: nat_iptables
     - role: essentials
+    - role: block_kernel_modules
+    - role: block_tls
     - role: user
     - role: mount
     - role: mariadb
@@ -26,4 +26,5 @@
     - role: warning_banners
     - role: auditd
     - role: sshd_hardening
+    - role: fail2ban
     - role: pam

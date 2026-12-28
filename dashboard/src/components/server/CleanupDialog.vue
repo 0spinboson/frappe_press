@@ -9,18 +9,21 @@
 		<template #body-content>
 			<div
 				v-if="$resources?.cleanupSpaceEstimation?.loading"
-				class="flex h-80 w-full items-center justify-center gap-2 text-base text-gray-700"
+				class="flex h-80 w-full items-center justify-center gap-2 text-base text-ink-gray-7"
 			>
 				<Spinner class="w-4" /> Analyzing ...
 			</div>
 
 			<div
 				v-else-if="$resources?.cleanupSpaceEstimation?.error"
-				class="flex h-80 w-full items-center justify-center text-red-600"
+				class="flex h-80 w-full items-center justify-center px-8 text-center text-base text-red-600"
 			>
-				Failed to fetch cleanup data.
+				{{
+					$resources.cleanupSpaceEstimation.error.messages?.[0] ||
+					'Failed to fetch cleanup data.'
+				}}
 			</div>
-			<div v-else-if="parsedData" class="flex flex-col gap-4 text-gray-800">
+			<div v-else-if="parsedData" class="flex flex-col gap-4 text-ink-gray-8">
 				<AlertBanner
 					title="Force cleanup is only allowed if the total reclaimable space is more than or equal to 500MB."
 					type="info"
@@ -108,6 +111,8 @@
 <script>
 import { Spinner } from 'frappe-ui';
 import { toast } from 'vue-sonner';
+import router from '../../router';
+import { getToastErrorMessage } from '../../utils/toast';
 
 export default {
 	name: 'CleanupDialog',
@@ -160,22 +165,47 @@ export default {
 			if (valueInGB > 1) return `${valueInGB.toFixed(2)}GB`;
 			return `${(valueInGB * 1024).toFixed(2)}MB`;
 		},
-		onCleanup() {
-			toast.promise(
-				this.server.cleanup.submit({
+		async onCleanup() {
+			const toastId = toast.loading('Starting cleanup...');
+			try {
+				await this.server.cleanup.submit({
 					force: true,
-				}),
-				{
-					loading: 'Starting cleanup...',
-					success: () => {
-						this.show = false;
-						return 'Cleanup started';
-					},
-					error: (err) => {
-						return 'Failed to start cleanup';
-					},
-				},
-			);
+				});
+				this.show = false;
+				toast.success('Cleanup started', { id: toastId });
+			} catch (error) {
+				if (error?.exc_type === 'OngoingAgentJob') {
+					this.showOngoingCleanupToast(error, toastId);
+					return;
+				}
+				toast.error(getToastErrorMessage(error, 'Failed to start cleanup'), {
+					id: toastId,
+				});
+			}
+		},
+		async showOngoingCleanupToast(error, toastId) {
+			const server = this.server.doc.name;
+			const job = await this.server.runningCleanupJob
+				.submit()
+				.catch(() => null);
+
+			// The dialog overlay blocks clicks on the toast, so close it first.
+			this.show = false;
+			toast.error(getToastErrorMessage(error), {
+				id: toastId,
+				duration: 10000,
+				action: job
+					? {
+							label: 'View Job',
+							onClick: () => {
+								router.push({
+									name: 'Server Job',
+									params: { name: server, id: job },
+								});
+							},
+						}
+					: undefined,
+			});
 		},
 	},
 };

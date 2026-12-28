@@ -4,10 +4,10 @@
   become: yes
   become_user: root
   gather_facts: yes
-  vars:
-    ansible_python_interpreter: auto_silent
   roles:
     - role: essentials
+    - role: block_kernel_modules
+    - role: block_tls
     - role: user
     - role: nginx
     - role: agent
@@ -15,4 +15,6 @@
     - role: node_exporter
     - role: user_ssh_certificate
     - role: filebeat
+    - role: auditd
     - role: clamav
+    - role: fail2ban

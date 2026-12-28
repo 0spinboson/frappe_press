@@ -22,7 +22,6 @@ frappe.ui.form.on('Bench', {
 			[__('Archive'), 'archive'],
 			[__('Take Process Snapshot'), 'take_process_snapshot'],
 			[__('Sync Sites Info'), 'sync_info'],
-			[__('Sync Sites Analytics'), 'sync_analytics'],
 			[__('Update All Sites'), 'update_all_sites'],
 			[
 				__('Generate NGINX Config'),
@@ -38,6 +37,11 @@ frappe.ui.form.on('Bench', {
 				__('Add SSH User to Proxy'),
 				'add_ssh_user',
 				!frm.doc.is_ssh_proxy_setup,
+			],
+			[
+				__('Reconfigure SSH'),
+				'reconfigure_ssh',
+				frm.doc.status === 'Active',
 			],
 			[__('Restart'), 'restart', frm.doc.status === 'Active'],
 			[__('Rebuild'), 'rebuild', frm.doc.status === 'Active'],

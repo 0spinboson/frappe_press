@@ -25,4 +25,8 @@ def set_context(key: str, value: dict):
 
 
 def add_user_context():
-	set_context("user_details", get_user_details())
+	if not frappe.request or not frappe.session or not frappe.session.data:
+		return
+	# The team of a disabled account is invalid, and telemetry must not stop its logout
+	with contextlib.suppress(frappe.AuthenticationError):
+		set_context("user_details", get_user_details())

@@ -10,18 +10,20 @@ from frappe import _
 from frappe.core.utils import find
 
 from press.api.bench import options
+from press.api.client import is_owned_by_team, raise_not_permitted
 from press.api.site import (
 	is_marketplace_app_source,
 	is_prepaid_marketplace_app,
 	protected,
 )
 from press.press.doctype.app.app import new_app as new_app_doc
+from press.press.doctype.github_installation.github_installation import validate_team_can_use_repository
 from press.press.doctype.marketplace_app.marketplace_app import (
 	MarketplaceApp,
 	get_plans_for_app,
 	get_total_installs_by_app,
 )
-from press.utils import get_app_tag, get_current_team, get_last_doc, is_user_part_of_team, unique
+from press.utils import docs, get_app_tag, get_current_team, get_last_doc, is_user_part_of_team, unique
 from press.utils.billing import get_frappe_io_connection
 
 if TYPE_CHECKING:
@@ -46,6 +48,7 @@ def get(app: str) -> dict:
 def get_install_app_options(marketplace_app: str) -> dict:
 	"""Get options for installing a marketplace app"""
 
+	from press.press.doctype.site_plan.site_plan import get_cheapest_private_bench_plan
 	from press.utils import get_nearest_cluster
 
 	restricted_site_plan_release_group = frappe.get_all(
@@ -54,14 +57,11 @@ def get_install_app_options(marketplace_app: str) -> dict:
 		ignore_permissions=True,
 	)
 	restricted_site_plans = [x.parent for x in restricted_site_plan_release_group]
-	private_site_plan = frappe.db.get_value(
-		"Site Plan",
-		{"private_benches": 1, "document_type": "Site", "price_inr": ["!=", 0]},
-		order_by="price_inr asc",
-	)
+	private_site_plan = get_cheapest_private_bench_plan()
 	public_site_plan = frappe.db.get_value(
 		"Site Plan",
 		{
+			"enabled": 1,
 			"private_benches": 0,
 			"document_type": "Site",
 			"price_inr": ["!=", 0],
@@ -171,7 +171,9 @@ def create_site_on_public_bench(
 		):
 			group = group[0].name
 		else:
-			frappe.throw("No release group found for the selected apps")
+			frappe.throw(
+				"We couldn't find a compatible bench group for the selected apps. Please make sure the apps share a common Frappe version, or pick a different combination of apps."
+			)
 
 	site = frappe.get_doc(
 		{
@@ -217,7 +219,9 @@ def create_site_on_private_bench(
 	)
 
 	if not all_latest_stable_version_supported:
-		frappe.throw("No stable version found for the selected app(s)")
+		frappe.throw(
+			"None of the selected apps have a stable release yet. Please choose apps with a published stable version, or contact the app publisher."
+		)
 
 	latest_stable_version_supported = sorted(all_latest_stable_version_supported, reverse=True)[0]
 
@@ -443,7 +447,7 @@ def update_app_image() -> str:
 	app_name = frappe.form_dict.docname
 	app_team = frappe.db.get_value("Marketplace App", app_name, "team")
 	# not permitted to update the app image if user is not a member of the current team
-	if app_team != current_team or not is_user_part_of_team(frappe.session.user, app_team):
+	if app_team != current_team and not is_user_part_of_team(frappe.session.user, app_team):
 		frappe.throw(_("You are not permitted to update the app image"), frappe.PermissionError)
 
 	file_content = frappe.local.uploaded_file
@@ -480,12 +484,16 @@ def convert_to_webp(file_content: bytes) -> bytes:
 
 	from PIL import Image
 
-	image_bytes = BytesIO()
 	image = Image.open(BytesIO(file_content))
-	image = image.convert("RGB")
+	# RGB conversion drops alpha and keeps leftover RGB in transparent pixels.
+	# Composite onto white first so logos with straight alpha stay intact.
+	if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
+		rgba = image.convert("RGBA")
+		background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+		image = Image.alpha_composite(background, rgba)
 
-	image.save(image_bytes, "webp")
-
+	image_bytes = BytesIO()
+	image.convert("RGB").save(image_bytes, "webp")
 	return image_bytes.getvalue()
 
 
@@ -495,7 +503,7 @@ def add_app_screenshot() -> str:
 	current_team = get_current_team()
 	app_name = frappe.form_dict.docname
 	app_team = frappe.db.get_value("Marketplace App", app_name, "team")
-	if app_team != current_team or not is_user_part_of_team(frappe.session.user, app_team):
+	if app_team != current_team and not is_user_part_of_team(frappe.session.user, app_team):
 		frappe.throw(_("You are not permitted to add app screenshots for this app"), frappe.PermissionError)
 	file_content = frappe.local.uploaded_file
 	file_name = frappe.local.uploaded_filename
@@ -527,7 +535,7 @@ def add_app_screenshot() -> str:
 			"image": file_url,
 		},
 	)
-	app_doc.save()
+	app_doc.save(ignore_permissions=True)
 
 	return file_url
 
@@ -577,7 +585,9 @@ def validate_app_image_dimensions(file_content):
 	im = Image.open(BytesIO(file_content))
 	im_width, im_height = im.size
 	if im_width != im_height or im_height < 300:
-		frappe.throw("Logo must be a square image atleast 300x300px in size")
+		frappe.throw(
+			"The logo must be a square image at least 300x300px in size. Please upload a larger square image."
+		)
 
 
 @frappe.whitelist()
@@ -588,6 +598,7 @@ def releases(
 	limit_page_length: int | None = None,
 ) -> list[dict]:
 	"""Return list of App Releases for this `app` and `source` in order of creation time"""
+	check_app_source_access((filters or {}).get("source"))
 
 	app_releases = frappe.get_all(
 		"App Release",
@@ -613,15 +624,25 @@ def releases(
 	return app_releases
 
 
+def check_app_source_access(source: str | None):
+	if is_desk_user(frappe.session.user):
+		return
+
+	if not isinstance(source, str) or not is_owned_by_team("App Source", source):
+		raise_not_permitted()
+
+
 @frappe.whitelist()
+@protected("App Source")
 def get_app_source(name: str) -> AppSource:
 	"""Return `App Source` document having `name`"""
 	return frappe.get_doc("App Source", name)
 
 
 @frappe.whitelist()
-def latest_approved_release(source: None | str) -> AppRelease:
+def latest_approved_release(source: str | None) -> AppRelease | None:
 	"""Return the latest app release with `approved` status"""
+	check_app_source_access(source)
 	return get_last_doc("App Release", {"source": source, "status": "Approved"})
 
 
@@ -633,19 +654,23 @@ def create_approval_request(name: str, app_release: str):
 
 
 @frappe.whitelist()
+@protected("App Release")
 def cancel_approval_request(app_release: str):
 	"""Cancel Approval Request for given `app_release`"""
 	get_latest_approval_request(app_release).cancel()
 
 
 @frappe.whitelist()
+@protected("App Release")
 def reason_for_rejection(app_release: str) -> str:
 	"""Return feedback given on a `Rejected` approval request"""
 	approval_request = get_latest_approval_request(app_release)
 	release_doc = frappe.get_doc("App Release", app_release)
 
 	if release_doc.status != "Rejected":
-		frappe.throw("The request for the given app release was not rejected!")
+		frappe.throw(
+			"This app release wasn't rejected, so there is no rejection reason to show. Rejection details are only available for releases that were reviewed and rejected."
+		)
 
 	return approval_request.reason_for_rejection
 
@@ -660,7 +685,9 @@ def get_latest_approval_request(app_release: str):
 	)
 
 	if len(approval_requests) == 0:
-		frappe.throw("No approval request exists for the given app release")
+		frappe.throw(
+			f"No review request exists for this app release yet. Please submit the release for review before checking its status. {docs.doc_link(docs.PUBLISH_APP)}."
+		)
 
 	approval_request = frappe.get_doc("App Release Approval Request", approval_requests[0])
 
@@ -739,6 +766,7 @@ def is_on_marketplace(app: str) -> bool:
 def new_app(app: dict):
 	name = app["name"]
 	team = get_current_team()
+	validate_team_can_use_repository(team, app["github_installation_id"], app["repository_url"])
 
 	if frappe.db.exists("App", name):
 		app_doc = frappe.get_doc("App", name)
@@ -788,7 +816,9 @@ def add_app(source: str, app: str):
 				marketplace_app.append("sources", {"source": source, "version": version})
 				marketplace_app.save(ignore_permissions=True)
 		else:
-			frappe.throw("A marketplace app already exists with the given versions!")
+			frappe.throw(
+				f"A marketplace app already exists for the selected versions. Please choose different versions, or edit the existing app instead. {docs.doc_link(docs.PUBLISH_APP)}."
+			)
 
 	return marketplace_app.name
 
@@ -831,6 +861,7 @@ def get_promotional_banners() -> list:
 
 
 @frappe.whitelist()
+@protected("Site")
 def get_marketplace_subscriptions_for_site(site: str):
 	subscriptions = frappe.db.get_all(
 		"Subscription",
@@ -901,15 +932,24 @@ def get_apps_with_plans(apps: list[str], release_group: str):
 
 @frappe.whitelist()
 def change_app_plan(subscription: str, new_plan: str):
-	is_free = frappe.db.get_value("Marketplace App Plan", new_plan, "price_usd") <= 0
-	if not is_free:
-		team = get_current_team(get_doc=True)
-		if not team.can_install_paid_apps():
-			frappe.throw(
-				"You cannot upgrade to paid plan on Free Credits. Please buy credits before trying to upgrade plan."
-			)
-
+	team = get_current_team(get_doc=True)
 	subscription_doc = frappe.get_doc("Subscription", subscription)
+	if subscription_doc.team != team.name and frappe.session.data.user_type != "System User":
+		frappe.throw("Not Permitted", frappe.PermissionError)
+
+	plan = frappe.db.get_value("Marketplace App Plan", new_plan, ["app", "price_usd"], as_dict=True)
+	if (
+		not plan
+		or subscription_doc.document_type != "Marketplace App"
+		or plan.app != subscription_doc.document_name
+	):
+		frappe.throw("Invalid plan for this subscription")
+
+	if plan.price_usd > 0 and not team.can_install_paid_apps():
+		frappe.throw(
+			"You cannot upgrade to paid plan on Free Credits. Please buy credits before trying to upgrade plan."
+		)
+
 	subscription_doc.enabled = 1
 	subscription_doc.plan = new_plan
 	subscription_doc.save(ignore_permissions=True)
@@ -977,6 +1017,7 @@ def submit_developer_reply(review: str, reply: str):
 
 
 @frappe.whitelist()
+@protected("Marketplace App")
 def get_subscriptions_list(marketplace_app: str) -> list:
 	app_sub = frappe.qb.DocType("Subscription")
 	app_plan = frappe.qb.DocType("Marketplace App Plan")
@@ -1018,6 +1059,7 @@ def get_subscriptions_list(marketplace_app: str) -> list:
 
 
 @frappe.whitelist()
+@protected("Marketplace App")
 def create_app_plan(marketplace_app: str, plan_data: dict):
 	app_plan_doc = frappe.get_doc(
 		{
@@ -1037,9 +1079,13 @@ def create_app_plan(marketplace_app: str, plan_data: dict):
 @frappe.whitelist()
 def update_app_plan(app_plan_name: str, updated_plan_data: dict):
 	if not updated_plan_data.get("title"):
-		frappe.throw("Plan title is required")
+		frappe.throw("Please enter a title for the plan.")
 
 	app_plan_doc = frappe.get_doc("Marketplace App Plan", app_plan_name)
+	if frappe.session.data.user_type != "System User":
+		app_team = frappe.db.get_value("Marketplace App", app_plan_doc.app, "team")
+		if app_team != get_current_team():
+			frappe.throw("Not Permitted", frappe.PermissionError)
 
 	no_of_active_subscriptions = frappe.db.count(
 		"Subscription",
@@ -1080,69 +1126,13 @@ def reset_features_for_plan(app_plan_doc: MarketplaceAppPlan, feature_list: list
 	app_plan_doc.features = []
 	for feature in feature_list:
 		if not feature:
-			frappe.throw("Feature cannot be empty string")
+			frappe.throw(
+				"Plan features can't be blank. Please enter a description for each feature, or remove the empty rows."
+			)
 		app_plan_doc.append("features", {"description": feature})
 
 	if save:
 		app_plan_doc.save(ignore_permissions=True)
-
-
-@frappe.whitelist()
-def get_payouts_list() -> list[dict]:
-	team = get_current_team()
-	payouts = frappe.get_all(
-		"Payout Order",
-		filters={"recipient": team},
-		fields=[
-			"name",
-			"status",
-			"period_end",
-			"mode_of_payment",
-			"net_total_inr",
-			"net_total_usd",
-		],
-		order_by="period_end desc",
-	)
-
-	return payouts  # noqa: RET504
-
-
-@frappe.whitelist()
-def get_payout_details(name: str) -> dict:
-	order_items = frappe.get_all(
-		"Payout Order Item",
-		filters={"parent": name},
-		fields=[
-			"name",
-			"document_name",
-			"site",
-			"rate",
-			"plan",
-			"total_amount",
-			"currency",
-			"net_amount",
-			"gateway_fee",
-			"quantity",
-			"commission",
-		],
-		order_by="idx",
-	)
-
-	payout_order = frappe.db.get_value(
-		"Payout Order",
-		name,
-		["status", "due_date", "mode_of_payment", "net_total_inr", "net_total_usd"],
-		as_dict=True,
-	)
-
-	grouped_items = {"usd_items": [], "inr_items": [], **payout_order}
-	for item in order_items:
-		if item.currency == "INR":
-			grouped_items["inr_items"].append(item)
-		else:
-			grouped_items["usd_items"].append(item)
-
-	return grouped_items
 
 
 def get_discount_percent(plan, discount=0.0):
@@ -1172,7 +1162,7 @@ def get_discount_percent(plan, discount=0.0):
 @frappe.whitelist(allow_guest=True)
 def login_via_token(token: str, team: str, site: str):
 	if not token or not isinstance(token, str):
-		frappe.throw("Invalid Token")
+		frappe.throw("This login token is invalid. Please return to your site and start the login again.")
 
 	team = team.replace(" ", "+")
 	token_exists = frappe.db.exists(
@@ -1224,7 +1214,7 @@ def subscriptions():
 @protected("App Source")
 @frappe.whitelist()
 def branches(name: str):
-	from press.api.github import branches as git_branches
+	from press.api.github import get_branches as git_branches
 
 	app_source = frappe.db.get_value(
 		"App Source",
@@ -1252,11 +1242,11 @@ def options_for_version(name: str):
 	frappe_version = frappe.get_all("Frappe Version", {"public": True}, pluck="name")
 	added_versions = frappe.get_all("Marketplace App Version", {"parent": name}, pluck="version")
 	app = frappe.db.get_value("Marketplace App", name, "app")
-	sources = frappe.get_all("App Source", {"app": app, "team": get_current_team()})
+	sources = frappe.get_all("App Source", {"app": app, "team": get_current_team()}, pluck="name")
 
 	branches_list = []
 	for source in sources:
-		branches_list.append(branches(source))
+		branches_list += branches(source)
 	branches_list = list(set(branches_list))
 
 	versions = list(set(frappe_version).difference(set(added_versions)))
@@ -1375,3 +1365,85 @@ def get_marketplace_apps() -> list[dict]:
 		apps = frappe.get_all("Marketplace App", {"status": "Published"}, ["name", "title", "route"])
 		frappe.cache().set_value("marketplace_apps", apps, expires_in_sec=60 * 60 * 24 * 7)
 	return apps
+
+
+def is_desk_user(user: str | None = None) -> bool:
+	"""
+	Checks if the given user is a system user.
+
+	:param user: User to check. If None, uses the current session user.
+	:return: True if the user is a system user, False otherwise.
+	"""
+	user = user or frappe.session.user
+	user_doc = frappe.get_cached_doc("User", user)
+	return user_doc.user_type == "System User"
+
+
+def _validate_app_audit_access(app: str) -> None:
+	current_team = get_current_team()
+	app_team = frappe.db.get_value("Marketplace App", app, "team")
+	# for impersonation, the session user needs to have system user role, in that case we allow seeing other audit reports.
+	if not is_desk_user(frappe.session.user):  # noqa: SIM102 - nested if makes the logic more readable.
+		# not permitted to get the audit report if user is not a member of the team of the marketplace app
+		if app_team != current_team and not is_user_part_of_team(frappe.session.user, app_team):
+			frappe.throw(
+				_("You are not permitted to get the audit report for this app"), frappe.PermissionError
+			)
+
+
+@frappe.whitelist(methods=["GET"])
+def get_app_audits(app: str) -> list[dict]:
+	"""Fetches audit report summaries for the list view."""
+	_validate_app_audit_access(app)
+
+	audits = frappe.get_all(
+		"Marketplace App Audit",
+		filters={"marketplace_app": app},
+		fields=[
+			"name",
+			"app_source",
+			"app_release",
+			"audit_type",
+			"audit_result",
+			"status",
+			"started_at",
+			"finished_at",
+		],
+		order_by="creation desc",
+	)
+	if not audits:
+		return []
+
+	return audits
+
+
+@frappe.whitelist(methods=["GET"])
+def get_app_audit(app: str, audit_name: str | None = None):
+	"""Fetches a single audit report with all checks. Falls back to latest if no name given."""
+	_validate_app_audit_access(app)
+
+	if not audit_name:
+		audit_name = frappe.db.get_value(
+			"Marketplace App Audit",
+			{"marketplace_app": app},
+			order_by="creation desc",
+		)
+
+	if not audit_name:
+		return None
+
+	audit = frappe.get_doc("Marketplace App Audit", audit_name)
+	if audit.marketplace_app != app:
+		frappe.throw(_("Audit does not belong to this app"), frappe.PermissionError)
+
+	result = audit.as_dict()
+	result["source_version"] = (
+		frappe.db.get_value(
+			"Marketplace App Version",
+			{"parent": app, "parenttype": "Marketplace App", "source": audit.app_source},
+			"version",
+		)
+		if audit.app_source
+		else None
+	)
+	return result

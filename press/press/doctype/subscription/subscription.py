@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import datetime
 from typing import TYPE_CHECKING
 
 import frappe
@@ -11,7 +12,10 @@ from frappe.model.document import Document
 from frappe.query_builder.functions import Coalesce, Count
 from frappe.utils import cint, flt
 
+from press.access.staff_roles import needs_staff_role
 from press.overrides import get_permission_query_conditions_for_doctype
+from press.press.doctype.database_server.database_server import DatabaseServer
+from press.press.doctype.s3_storage_plan.s3_storage_plan import AUDIT_LOG_STORAGE_PLAN
 from press.press.doctype.site_plan.site_plan import SitePlan
 from press.utils import log_error
 from press.utils.jobs import has_job_timeout_exceeded
@@ -99,7 +103,12 @@ class Subscription(Document):
 		self.validate_duplicate()
 
 	def on_update(self):
-		if self.plan_type in ["Server Storage Plan", "Server Snapshot Plan"]:
+		if self.plan_type in [
+			"Server Storage Plan",
+			"Server Snapshot Plan",
+			"Static IP Plan",
+			"S3 Storage Plan",
+		]:
 			return
 
 		doc = self.get_subscribed_document()
@@ -147,6 +156,7 @@ class Subscription(Document):
 		return False
 
 	@frappe.whitelist()
+	@needs_staff_role("Press Billing Manager")
 	def create_usage_record(self, date: DF.Date | None = None):  # noqa: C901
 		cannot_charge = not self.can_charge_for_subscription()
 		if cannot_charge:
@@ -166,8 +176,8 @@ class Subscription(Document):
 		if team.billing_team and team.payment_mode == "Paid By Partner":
 			team = frappe.get_cached_doc("Team", team.billing_team)
 
-		if not team.get_upcoming_invoice():
-			team.create_upcoming_invoice()
+		if not team.get_upcoming_invoice(date):
+			team.create_upcoming_invoice(date)
 
 		plan = frappe.get_cached_doc(self.plan_type, self.plan)
 
@@ -186,6 +196,12 @@ class Subscription(Document):
 				),
 				2,
 			)
+
+		elif self.plan_type == "S3 Storage Plan" and self.plan == AUDIT_LOG_STORAGE_PLAN:
+			price = plan.price_inr if team.currency == "INR" else plan.price_usd
+			price_per_day = price / plan.period  # no rounding off to avoid discrepancies
+			database_server = DatabaseServer("Database Server", self.document_name)
+			amount = flt(price_per_day * database_server.get_audit_log_storage_gb(), 2)
 		else:
 			amount = plan.get_price_for_interval(self.interval, team.currency)
 
@@ -240,11 +256,23 @@ class Subscription(Document):
 			date = date or frappe.utils.today()
 			filters.update({"date": date})
 
-		if self.interval == "Monthly":
+		elif self.interval == "Monthly":
 			date = frappe.utils.getdate()
 			first_day = frappe.utils.get_first_day(date)
 			last_day = frappe.utils.get_last_day(date)
 			filters.update({"date": ("between", (first_day, last_day))})
+
+		elif self.interval == "Hourly":
+			last_usage_record = frappe.db.get_value(
+				"Usage Record", filters, ["date", "time"], order_by="creation desc", as_dict=True
+			)
+			if not last_usage_record:
+				return False
+
+			last_datetime = datetime.datetime.combine(
+				last_usage_record.date, frappe.utils.get_time(last_usage_record.time)
+			)
+			return (frappe.utils.now_datetime() - last_datetime).total_seconds() < 3600
 
 		result = frappe.db.get_all("Usage Record", filters=filters, limit=1)
 		return bool(result)
@@ -253,6 +281,7 @@ class Subscription(Document):
 		if not self.is_new():
 			return
 		filters = {
+			"enabled": 1,
 			"team": self.team,
 			"document_type": self.document_type,
 			"document_name": self.document_name,
@@ -343,15 +372,19 @@ def paid_plans():
 		"Server Plan",
 		"Server Storage Plan",
 		"Cluster Plan",
+		"Static IP Plan",
+		"S3 Storage Plan",
 	]
 
 	for name in doctypes:
 		doctype = frappe.qb.DocType(name)
+		# A plan priced in only one currency is still paid for teams in that currency
+		has_price = (doctype.price_inr > 0) | (doctype.price_usd > 0)
 		if name in ("Server Plan", "Site Plan"):
 			paid_plans += (
 				frappe.qb.from_(doctype)
 				.select(doctype.name)
-				.where(doctype.price_inr > 0)
+				.where(has_price)
 				.where((doctype.enabled == 1) | (doctype.legacy_plan == 1))
 				.run(pluck=True)
 			)
@@ -359,7 +392,7 @@ def paid_plans():
 			paid_plans += (
 				frappe.qb.from_(doctype)
 				.select(doctype.name)
-				.where(doctype.price_inr > 0)
+				.where(has_price)
 				.where(doctype.enabled == 1)
 				.run(pluck=True)
 			)
