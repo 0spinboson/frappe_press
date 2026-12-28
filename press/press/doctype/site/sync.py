@@ -14,7 +14,6 @@ def sync_setup_wizard_status():
 			"domain": ("in", ("erpnext.com", "frappe.cloud", "frappehr.com", "frappedesk.com")),
 		},
 		pluck="name",
-		order_by="RAND()",
 		limit=20,
 	)
 

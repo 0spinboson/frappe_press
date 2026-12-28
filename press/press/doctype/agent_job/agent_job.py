@@ -745,7 +745,6 @@ def fail_old_jobs():
 			"creation": ("<", add_days(None, -STUCK_JOB_DAYS)),
 		},
 		limit=100,
-		order_by="RAND()",
 		pluck="name",
 	)
 	update_status(failed_jobs, "Failure")
@@ -759,7 +758,6 @@ def fail_old_jobs():
 			"status": ("in", ["Undelivered", "Pending", "Running"]),
 		},
 		limit=100,
-		order_by="RAND()",
 		pluck="name",
 	)
 

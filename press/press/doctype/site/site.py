@@ -6322,7 +6322,6 @@ def sync_sites_setup_wizard_complete_status():
 			"team": ("!=", team_name),
 		},
 		pluck="name",
-		order_by="RAND()",
 		limit=100,
 	)
 	for site in sites:

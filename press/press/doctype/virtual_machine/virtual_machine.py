@@ -3541,7 +3541,6 @@ def snapshot_aws_servers():
 			"series": "f",
 			"disable_server_snapshot": 0,
 		},
-		order_by="RAND()",
 		pluck="name",
 		limit_page_length=50,
 	)
