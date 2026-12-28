@@ -209,7 +209,7 @@ PRIORITY_SCHEDULED_JOBS = ("press.press.doctype.agent_job.agent_job.poll_pending
 
 class PressScheduledJobType(ScheduledJobType):
 	def enqueue(self, force=False) -> bool:
-		"""ScheduledJobType.enqueue of Frappe 16, with `at_front` for priority jobs. Keep the two in step."""
+		"""ScheduledJobType.enqueue of Frappe 15, with `at_front` for priority jobs. Keep the two in step."""
 		if self.method not in PRIORITY_SCHEDULED_JOBS:
 			return super().enqueue(force)
 		if not (self.is_event_due() or force):
@@ -224,7 +224,6 @@ class PressScheduledJobType(ScheduledJobType):
 			queue=self.get_queue_name(),
 			job_type=self.method,
 			job_id=self.rq_job_id,
-			scheduled_job_type=self.name,
 			at_front=True,
 		)
 		return True

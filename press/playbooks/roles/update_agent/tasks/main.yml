@@ -20,7 +20,8 @@
       fetch upstream
   args:
     chdir: /home/frappe/agent/repo
-    stdin: "{{ agent_github_access_token | default('') }}"
+    # Never empty: with no input, newer Ansible leaves `read` waiting forever
+    stdin: "{{ agent_github_access_token | default('no-token', true) }}"
   no_log: true
   register: agent_fetch
   failed_when: false

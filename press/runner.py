@@ -336,15 +336,19 @@ class Ansible:
 		self.task_list = []
 		for role in play.get_roles():
 			for task in tasks_of(role.get_task_blocks()):
+				# An import_role task belongs to the imported role, which is what the callback looks up
+				role_name = task._role.get_name() if task._role else role.get_name()
+				if task.name in self.tasks.get(role_name, {}):
+					continue
 				task_doc = frappe.get_doc(
 					{
 						"doctype": "Ansible Task",
 						"play": self.play,
-						"role": role.get_name(),
+						"role": role_name,
 						"task": task.name,
 					}
 				).insert(ignore_permissions=True)
-				self.tasks.setdefault(role.get_name(), {})[task.name] = task_doc.name
+				self.tasks.setdefault(role_name, {})[task.name] = task_doc.name
 				self.task_list.append(task_doc.name)
 
 
@@ -361,7 +365,7 @@ def tasks_of(blocks: list[Block]) -> typing.Iterator[Task]:
 		for task in block.block + block.rescue + block.always:
 			if isinstance(task, Block):
 				yield from tasks_of([task])
-			else:
+			elif not task.implicit:  # newer Ansible ends each role with an unnamed task of its own
 				yield task
 
 
